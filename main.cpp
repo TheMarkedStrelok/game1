@@ -2,9 +2,12 @@
 #include "main.hpp"
 #include "models/player.hpp"
 #include "models/terrain.hpp"
+#include "models/weapon.hpp"
 
 #include <commctrl.h>
 #include <d3dcompiler.h>
+#include <d2d1_1.h>
+#include <dwrite.h>
 #include <iphlpapi.h>
 #include <mmsystem.h>
 #include <netfw.h>
@@ -25,6 +28,8 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -53,9 +58,12 @@ constexpr UINT kAmdVendor = 0x1002;
 constexpr UINT kIntelVendor = 0x8086;
 
 constexpr float kWalkSpeed = 1.4f;
-constexpr float kSprintBonus = 5.0f;
+constexpr float kSprintBonus = 2.0f;
 constexpr float kGravity = 9.8f;
 constexpr float kJumpSpeed = 4.6f;
+constexpr float kStepClimbSpeed = 3.8f;
+constexpr float kStepDropSpeed = 4.4f;
+constexpr float kMaxSmoothStep = 0.90f;
 constexpr float kFloorHalf = kTerrainHalf;
 constexpr float kPlayerSize = 1.0f;
 constexpr float kPlayerHalf = kPlayerSize * 0.5f;
@@ -65,12 +73,53 @@ constexpr float kBlockDepth = kPlayerSize;
 constexpr float kBlockHeight = kPlayerHeight * 0.25f;
 constexpr unsigned kMaxBlocks = 512;
 constexpr unsigned kBlockVertexCapacity = kMaxBlocks * 36;
-constexpr unsigned kOutlineVertexCapacity = 24;
+constexpr unsigned kOutlineVertexCapacity = 512;
+constexpr unsigned kBlastVertexCapacity = 8192;
+constexpr int kBlastSlots = 256;
+constexpr int kScorchMax = 48;
+constexpr float kMortarHalf = 5.0f;
+constexpr unsigned kGasVertexCapacity = 131072;
+constexpr int kGasCanMax = 8;
+constexpr int kGasCloudMax = 4;
+constexpr int kGasSphereCount = 48;
+constexpr float kGasJetGain = 0.72f;
+constexpr float kGasLinger = 20.0f;
+constexpr float kGasFade = 7.0f;
+constexpr float kGasRadius = 15.0f;
+constexpr float kGasTickDamage = 5.0f;
+constexpr float kGasBloom = 2.4f;
+constexpr float kGasCraterRadius = 1.35f;
+constexpr float kGasCraterDamage = 72.0f;
+constexpr int kFireZoneMax = 4;
+constexpr int kFireSphereCount = 32;
+constexpr float kFireRadius = 10.0f;
+constexpr float kFireTickDamage = 15.0f;
+constexpr float kFireDuration = 12.0f;
+constexpr float kFireJetGain = 0.88f;
+constexpr float kQuietBirdsDelay = 120.0f;
+constexpr float kBirdsFadeTime = 10.0f;
+constexpr float kBirdsGain = 0.16f;
+constexpr float kRifleReloadTime = 1.87f;
+constexpr float kSniperReloadTime = 2.59f;
+constexpr unsigned long long kDevPassHash = 0xA446137F0A162225ULL;
+
+unsigned long long hashDevPass(const wchar_t* text) {
+    unsigned long long hash = 14695981039346656037ULL;
+    char utf8[32] = {};
+    WideCharToMultiByte(CP_UTF8, 0, text ? text : L"", -1, utf8, 32, nullptr, nullptr);
+    for (int i = 0; utf8[i] != '\0'; ++i) {
+        hash ^= static_cast<unsigned char>(utf8[i]);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
 constexpr float kCrouchHeight = kPlayerHeight * 0.5f;
 constexpr float kShoulderBack = 2.6f;
 constexpr float kShoulderRight = 0.72f;
 constexpr float kShoulderLift = 0.18f;
 constexpr float kFovY = 1.22173048f;
+constexpr unsigned kHudVertexCapacity = 65536;
+constexpr unsigned kWeaponVertexCapacity = 65536;
 
 const char kShaderSource[] = R"(
 cbuffer Frame : register(b0) {
@@ -83,6 +132,14 @@ cbuffer Frame : register(b0) {
     float tanHalf;
     float3 sunDir;
     float sunPad;
+    float saturation;
+    float3 satPad;
+    float4 build0;
+    float4 build1;
+    float boxCount;
+    float3 shadowPad;
+    float3 camPos;
+    float weather;
 };
 
 struct VSIn {
@@ -93,11 +150,16 @@ struct VSIn {
 struct VSOut {
     float4 pos : SV_Position;
     float3 color : COLOR0;
+    float3 world : TEXCOORD0;
 };
 
 VSOut VSMain(VSIn input) {
     VSOut o;
-    if (sky > 1.5) {
+    o.world = input.pos;
+    if (sky > 2.5) {
+        o.pos = mul(float4(input.pos, 1.0), viewProj);
+        o.color = input.color;
+    } else if (sky > 1.5) {
         o.pos = float4(input.pos.xy, 0.0, 1.0);
         o.color = input.color;
     } else if (sky > 0.5) {
@@ -110,7 +172,111 @@ VSOut VSMain(VSIn input) {
     return o;
 }
 
+Texture2D heightTex : register(t0);
+Texture3D buildTex0 : register(t1);
+Texture3D buildTex1 : register(t2);
+StructuredBuffer<float4> shadowBoxes : register(t3);
+SamplerState shadowSamp : register(s0);
+
+float3 graded(float3 color) {
+    float luma = dot(color, float3(0.299, 0.587, 0.114));
+    return lerp(float3(luma, luma, luma), color, saturation);
+}
+
+float sampleTerrain(float x, float z) {
+    float2 uv = float2((x + 40.0) / 80.0, (z + 40.0) / 80.0);
+    return heightTex.SampleLevel(shadowSamp, uv, 0).r;
+}
+
+bool rayBox(float3 origin, float3 dir, float3 bmin, float3 bmax) {
+    float3 inv = 1.0 / dir;
+    float3 t0 = (bmin - origin) * inv;
+    float3 t1 = (bmax - origin) * inv;
+    float3 tmin = min(t0, t1);
+    float3 tmax = max(t0, t1);
+    float tNear = max(max(tmin.x, tmin.y), tmin.z);
+    float tFar = min(min(tmax.x, tmax.y), tmax.z);
+    return tFar >= max(tNear, 0.0);
+}
+
+bool hitBuilding(float3 origin, float3 dir, float4 frame, Texture3D occ) {
+    float cs = cos(frame.z);
+    float sn = sin(frame.z);
+    float3 localO;
+    float dx = origin.x - frame.x;
+    float dz = origin.z - frame.y;
+    localO.x = dx * cs + dz * sn;
+    localO.y = origin.y - frame.w;
+    localO.z = -dx * sn + dz * cs;
+    float3 localD;
+    localD.x = dir.x * cs + dir.z * sn;
+    localD.y = dir.y;
+    localD.z = -dir.x * sn + dir.z * cs;
+    float3 bmin = float3(-4.40, -0.55, -3.60);
+    float3 bmax = bmin + float3(21.0, 13.0, 18.0) * 0.42;
+    float3 inv = 1.0 / localD;
+    float3 t0 = (bmin - localO) * inv;
+    float3 t1 = (bmax - localO) * inv;
+    float3 tmin = min(t0, t1);
+    float3 tmax = max(t0, t1);
+    float tNear = max(max(tmin.x, tmin.y), tmin.z);
+    float tFar = min(min(tmax.x, tmax.y), tmax.z);
+    if (tFar < max(tNear, 0.0)) {
+        return false;
+    }
+    float t = max(tNear, 0.02);
+    [loop] for (int i = 0; i < 28; ++i) {
+        if (t > tFar) {
+            break;
+        }
+        float3 p = localO + localD * t;
+        float3 uvw = (p - bmin) / (bmax - bmin);
+        if (occ.SampleLevel(shadowSamp, float3(uvw.x, uvw.z, uvw.y), 0).r > 0.5) {
+            return true;
+        }
+        t += 0.22;
+    }
+    return false;
+}
+
+float traceShadow(float3 world) {
+    float3 origin = world + sunDir * 0.10;
+    [loop] for (int s = 1; s <= 36; ++s) {
+        float3 p = origin + sunDir * (0.28 * s);
+        if (p.x > -40.0 && p.x < 40.0 && p.z > -40.0 && p.z < 40.0) {
+            if (p.y + 0.04 < sampleTerrain(p.x, p.z)) {
+                return 0.38;
+            }
+        }
+        if (p.y > 18.0) {
+            break;
+        }
+    }
+    int count = (int)boxCount;
+    [loop] for (int i = 0; i < count; ++i) {
+        float4 b0 = shadowBoxes[i * 2];
+        float4 b1 = shadowBoxes[i * 2 + 1];
+        float midX = (b0.x + b1.x) * 0.5;
+        float midZ = (b0.z + b1.z) * 0.5;
+        float dx = world.x - midX;
+        float dz = world.z - midZ;
+        if (dx * dx + dz * dz > 64.0) {
+            continue;
+        }
+        if (rayBox(origin, sunDir, b0.xyz, b1.xyz)) {
+            return 0.38;
+        }
+    }
+    if (hitBuilding(origin, sunDir, build0, buildTex0) || hitBuilding(origin, sunDir, build1, buildTex1)) {
+        return 0.38;
+    }
+    return 1.0;
+}
+
 float4 PSMain(VSOut input) : SV_Target {
+    if (sky > 2.5) {
+        return float4(input.color, sunPad);
+    }
     if (sky > 1.5) {
         return float4(input.color, 1.0);
     }
@@ -119,17 +285,42 @@ float4 PSMain(VSOut input) : SV_Target {
         float3 horizon = float3(0.66, 0.83, 0.98);
         float3 zenith = float3(0.15, 0.38, 0.86);
         float3 below = float3(0.07, 0.18, 0.42);
+        if (weather > 0.5 && weather < 1.5) {
+            horizon = float3(0.62, 0.64, 0.66);
+            zenith = float3(0.48, 0.50, 0.53);
+            below = float3(0.40, 0.42, 0.44);
+        } else if (weather > 1.5) {
+            horizon = float3(0.46, 0.48, 0.50);
+            zenith = float3(0.28, 0.30, 0.33);
+            below = float3(0.22, 0.23, 0.25);
+        }
         float3 color = dir.y >= 0.0
             ? lerp(horizon, zenith, saturate(dir.y))
             : lerp(horizon, below, saturate(-dir.y));
+        if (weather > 1.5) {
+            float n = frac(sin(dot(dir.xz, float2(12.9898, 78.233))) * 43758.5453);
+            float n2 = frac(sin(dot(dir.xy + dir.z, float2(39.346, 11.135))) * 23421.631);
+            float cloud = saturate((n * 0.65 + n2 * 0.35 - 0.42) * 2.4);
+            color = lerp(color, float3(0.58, 0.59, 0.61), cloud * saturate(dir.y + 0.15));
+        }
         float sunAmount = saturate(dot(dir, sunDir));
         float sun = sunAmount * sunAmount;
         sun *= sun;
-        color += float3(1.0, 0.86, 0.55) * sun * sunAmount;
-        color += float3(1.0, 0.72, 0.32) * sun * 0.18;
-        return float4(color, 1.0);
+        float sunScale = weather > 0.5 ? 0.18 : 1.0;
+        color += float3(1.0, 0.86, 0.55) * sun * sunAmount * sunScale;
+        color += float3(1.0, 0.72, 0.32) * sun * 0.18 * sunScale;
+        return float4(graded(color), 1.0);
     }
-    return float4(input.color, 1.0);
+    float shade = traceShadow(input.world);
+    float3 lit = input.color * shade;
+    if (weather > 0.5 && weather < 1.5) {
+        float dist = length(input.world - camPos);
+        float fog = saturate((dist - 6.0) / 26.0);
+        lit = lerp(lit, float3(0.58, 0.60, 0.62), fog);
+    } else if (weather > 1.5) {
+        lit *= 0.78;
+    }
+    return float4(graded(lit), 1.0);
 }
 )";
 
@@ -143,6 +334,14 @@ struct FrameCB {
     float tanHalf;
     DirectX::XMFLOAT3 sunDir;
     float sunPad;
+    float saturation;
+    float satPad[3];
+    DirectX::XMFLOAT4 build0;
+    DirectX::XMFLOAT4 build1;
+    float boxCount;
+    float shadowPad[3];
+    DirectX::XMFLOAT3 camPos;
+    float weather;
 };
 
 static_assert(sizeof(FrameCB) % 16 == 0, "frame constant buffer alignment");
@@ -480,13 +679,28 @@ HMENU makeMenu() {
     AppendMenuW(settings, MF_POPUP, reinterpret_cast<UINT_PTR>(sizes), L"Window Size");
     AppendMenuW(settings, MF_STRING, kFullscreenCommand, L"Fullscreen");
     AppendMenuW(settings, MF_STRING, kAudioCommand, L"Audio");
+    AppendMenuW(settings, MF_STRING, kAimCommand, L"Aim");
     AppendMenuW(settings, MF_STRING, kNetworkCommand, L"Network");
+    AppendMenuW(settings, MF_STRING, kNameCommand, L"Player Name");
     AppendMenuW(settings, MF_STRING, kSaveSettingsCommand, L"Save Settings");
+    AppendMenuW(settings, MF_STRING, kUnstuckCommand, L"Unstuck");
     AppendMenuW(settings, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(settings, MF_STRING, kMemoryViewCommand, L"Memory View");
 
     HMENU bar = CreateMenu();
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(settings), L"Settings");
+    HMENU dev = CreatePopupMenu();
+    AppendMenuW(dev, MF_STRING, kDevUnlockCommand, L"Unlock Dev");
+    AppendMenuW(dev, MF_STRING, kDevMortarCommand, L"Grant Mortar Strike");
+    AppendMenuW(dev, MF_STRING, kDevGasCommand, L"Grant Gas Strike");
+    AppendMenuW(dev, MF_STRING, kDevFireCommand, L"Grant FireBomb");
+    AppendMenuW(dev, MF_STRING, kDevThirdPersonCommand, L"Third Person");
+    AppendMenuW(dev, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(dev, MF_STRING, kDevSpawnCommand, L"Spawn Player");
+    AppendMenuW(dev, MF_STRING, kDevTeamBlueCommand, L"Dummy Team Blue");
+    AppendMenuW(dev, MF_STRING, kDevTeamRedCommand, L"Dummy Team Red");
+    CheckMenuItem(dev, kDevTeamRedCommand, MF_CHECKED);
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(dev), L"Dev");
     return bar;
 }
 
@@ -586,32 +800,29 @@ bool GameWindow::create(HINSTANCE instance) {
     }
     m_memoryClassRegistered = true;
 
-    const DWORD style = WS_OVERLAPPEDWINDOW;
-    RECT bounds{0, 0, m_clientW, m_clientH};
-    AdjustWindowRectEx(&bounds, style, TRUE, 0);
-
-    const int outerW = bounds.right - bounds.left;
-    const int outerH = bounds.bottom - bounds.top;
-    const int screenW = GetSystemMetrics(SM_CXSCREEN);
-    const int screenH = GetSystemMetrics(SM_CYSCREEN);
-    const int x = screenW > outerW ? (screenW - outerW) / 2 : 0;
-    const int y = screenH > outerH ? (screenH - outerH) / 2 : 0;
+    m_windowedStyle = WS_OVERLAPPEDWINDOW;
+    m_fullscreen = true;
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor);
+    const int outerW = monitor.rcMonitor.right - monitor.rcMonitor.left;
+    const int outerH = monitor.rcMonitor.bottom - monitor.rcMonitor.top;
 
     m_hwnd = CreateWindowExW(
         0,
         kGameClass,
-        L"Game",
-        style,
-        x,
-        y,
+        L"Counter Nigger 3",
+        WS_POPUP | WS_VISIBLE,
+        monitor.rcMonitor.left,
+        monitor.rcMonitor.top,
         outerW,
         outerH,
         nullptr,
-        makeMenu(),
+        nullptr,
         instance,
         this);
 
     startNetwork();
+    m_screen = GameScreen::Menu;
     return m_hwnd != nullptr;
 }
 
@@ -619,10 +830,10 @@ int GameWindow::run(int showCommand) {
     ShowWindow(m_hwnd, showCommand);
     UpdateWindow(m_hwnd);
     requestFirewallAccess();
-    if (m_fullscreen) {
-        m_fullscreen = false;
-        setFullscreen(true);
-    }
+    m_fullscreen = false;
+    setFullscreen(true);
+    SetMenu(m_hwnd, nullptr);
+    syncMenuCursor();
 
     MSG msg{};
     for (;;) {
@@ -681,6 +892,21 @@ LRESULT GameWindow::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             resize(LOWORD(lp), HIWORD(lp));
         }
         return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && menuCursorWanted()) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            setCursorHidden(false);
+            return TRUE;
+        }
+        break;
+    case WM_ENTERMENULOOP:
+        m_menuLoop = true;
+        syncMenuCursor();
+        return 0;
+    case WM_EXITMENULOOP:
+        m_menuLoop = false;
+        syncMenuCursor();
+        return 0;
     case WM_COMMAND: {
         const UINT id = LOWORD(wp);
         if (id >= kSizeMenuBase && id < kSizeMenuBase + static_cast<UINT>(kStandardSizeCount)) {
@@ -700,17 +926,64 @@ LRESULT GameWindow::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             openAudioView();
             return 0;
         }
+        if (id == kAimCommand) {
+            openAimView();
+            return 0;
+        }
         if (id == kNetworkCommand) {
             openNetworkView();
+            return 0;
+        }
+        if (id == kNameCommand) {
+            openNameView();
             return 0;
         }
         if (id == kSaveSettingsCommand) {
             saveSettings();
             return 0;
         }
+        if (id == kDevUnlockCommand || id == kDevMortarCommand || id == kDevGasCommand || id == kDevFireCommand || id == kDevThirdPersonCommand
+            || id == kDevSpawnCommand || id == kDevTeamBlueCommand || id == kDevTeamRedCommand) {
+            if (!requireDev(id)) {
+                return 0;
+            }
+            runDevCommand(id);
+            return 0;
+        }
+        if (id == kUnstuckCommand) {
+            tryUnstuck();
+            return 0;
+        }
         break;
     }
     case WM_LBUTTONDOWN:
+        if (frontEndOpen()) {
+            clickFrontEnd(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+            return 0;
+        }
+        if (m_loadoutOpen) {
+            clickLoadout(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+            return 0;
+        }
+        if (matchFrozen()) {
+            return 0;
+        }
+        if (m_mortarAiming) {
+            fireMortar();
+            return 0;
+        }
+        if (m_gasAiming) {
+            fireGas();
+            return 0;
+        }
+        if (m_fireAiming) {
+            fireFireBomb();
+            return 0;
+        }
+        if (m_dead) {
+            clickDeathScreen(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+            return 0;
+        }
         m_useHeld = true;
         useSelected();
         return 0;
@@ -718,29 +991,36 @@ LRESULT GameWindow::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         m_useHeld = false;
         return 0;
     case WM_RBUTTONDOWN:
+        if (frontEndOpen() || m_loadoutOpen || m_inventoryOpen) {
+            return 0;
+        }
         m_looking = true;
-        m_aiming = m_hotbarId[m_hotbar] == 1;
+        m_aiming = m_hotbarId[m_hotbar] == 1 && !m_dead;
         SetCapture(hwnd);
         GetCursorPos(&m_lookCursor);
-        ShowCursor(FALSE);
+        setCursorHidden(true);
         return 0;
     case WM_RBUTTONUP:
         if (m_looking) {
             m_looking = false;
             m_aiming = false;
             ReleaseCapture();
-            if (!m_mouseLocked) {
-                ShowCursor(TRUE);
-            }
+            syncMenuCursor();
         }
         return 0;
     case WM_MOUSEMOVE:
+        if (m_loadoutOpen || m_inventoryOpen) {
+            m_loadoutMouseX = static_cast<short>(LOWORD(lp));
+            m_loadoutMouseY = static_cast<short>(HIWORD(lp));
+            return 0;
+        }
         if (m_looking || m_mouseLocked) {
             POINT cursor{};
             GetCursorPos(&cursor);
             const float dx = static_cast<float>(cursor.x - m_lookCursor.x);
             const float dy = static_cast<float>(cursor.y - m_lookCursor.y);
-            const float look = m_aiming ? 0.0016f : 0.0028f;
+            const int aimSlider = m_aiming ? m_aimScoped : m_aimRegular;
+            const float look = (m_aiming ? 0.0016f : 0.0028f) * (static_cast<float>(aimSlider) / 50.0f);
             m_yaw += dx * look;
             m_pitch -= dy * look;
             if (m_pitch > 1.15f) {
@@ -763,9 +1043,7 @@ LRESULT GameWindow::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ReleaseCapture();
         }
         ClipCursor(nullptr);
-        if (m_looking || m_mouseLocked) {
-            ShowCursor(TRUE);
-        }
+        setCursorHidden(false);
         m_looking = false;
         m_aiming = false;
         break;
@@ -866,6 +1144,7 @@ LRESULT GameWindow::handleMemory(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DESTROY:
         m_memoryHwnd = nullptr;
+        syncMenuCursor();
         m_memoryList = nullptr;
         m_memoryHex = nullptr;
         m_memoryLabel = nullptr;
@@ -957,14 +1236,14 @@ bool GameWindow::initDevice() {
         m_clientH = kStandardSizes[kDefaultSizeIndex].height;
     }
 
-    if (!createSwapChain(m_clientW, m_clientH) || !createRenderTarget() || !createShaders() || !createScene()) {
+    if (!createSwapChain(m_clientW, m_clientH) || !createRenderTarget() || !createUiText() || !createShaders() || !createScene()) {
         releaseGpu();
         return false;
     }
 
     wchar_t title[192];
     const wchar_t* vendor = m_gpu.isAmd ? L"AMD" : (m_gpu.isIntel ? L"Intel" : L"GPU");
-    swprintf_s(title, L"Game — %s (%s)", vendor, m_gpu.name);
+    swprintf_s(title, L"Counter Nigger 3 — %s (%s)", vendor, m_gpu.name);
     SetWindowTextW(m_hwnd, title);
     m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER);
     return true;
@@ -1045,14 +1324,14 @@ bool GameWindow::createShaders() {
 
     HRESULT hr = D3DCompile(
         kShaderSource, sizeof(kShaderSource) - 1, nullptr, nullptr, nullptr,
-        "VSMain", "vs_4_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &vsBlob, &errors);
+        "VSMain", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &vsBlob, &errors);
     if (FAILED(hr)) {
         MessageBoxW(m_hwnd, L"Vertex shader failed to compile.", L"Game", MB_ICONERROR);
         return false;
     }
     hr = D3DCompile(
         kShaderSource, sizeof(kShaderSource) - 1, nullptr, nullptr, nullptr,
-        "PSMain", "ps_4_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &psBlob, &errors);
+        "PSMain", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &psBlob, &errors);
     if (FAILED(hr)) {
         MessageBoxW(m_hwnd, L"Pixel shader failed to compile.", L"Game", MB_ICONERROR);
         return false;
@@ -1103,6 +1382,35 @@ bool GameWindow::createShaders() {
     if (FAILED(hr)) {
         return false;
     }
+    D3D11_DEPTH_STENCIL_DESC depthRead{};
+    depthRead.DepthEnable = TRUE;
+    depthRead.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    depthRead.DepthFunc = D3D11_COMPARISON_LESS;
+    hr = m_device->CreateDepthStencilState(&depthRead, &m_depthRead);
+    if (FAILED(hr)) {
+        return false;
+    }
+    D3D11_DEPTH_STENCIL_DESC depthOccluded{};
+    depthOccluded.DepthEnable = TRUE;
+    depthOccluded.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    depthOccluded.DepthFunc = D3D11_COMPARISON_GREATER;
+    hr = m_device->CreateDepthStencilState(&depthOccluded, &m_depthOccluded);
+    if (FAILED(hr)) {
+        return false;
+    }
+    D3D11_BLEND_DESC blend{};
+    blend.RenderTarget[0].BlendEnable = TRUE;
+    blend.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    blend.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    blend.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = m_device->CreateBlendState(&blend, &m_blend);
+    if (FAILED(hr)) {
+        return false;
+    }
 
     D3D11_BUFFER_DESC constants{};
     constants.ByteWidth = sizeof(FrameCB);
@@ -1121,7 +1429,7 @@ bool GameWindow::createScene() {
     m_skyCount = ARRAYSIZE(sky);
     m_skyVB = makeStaticVB(m_device.Get(), sky, m_skyCount);
 
-    terrainReset();
+    terrainSetSeed(m_worldSeed);
     D3D11_BUFFER_DESC terrainVB{};
     terrainVB.ByteWidth = sizeof(Vertex) * kTerrainVertexCapacity;
     terrainVB.Usage = D3D11_USAGE_DYNAMIC;
@@ -1139,19 +1447,33 @@ bool GameWindow::createScene() {
     }
     uploadTerrain();
 
-    float spawnHeight = 0.0f;
-    m_playerY = groundAt(m_playerX, m_playerZ, spawnHeight) ? spawnHeight : 0.0f;
+    D3D11_BUFFER_DESC sceneryDesc{};
+    sceneryDesc.ByteWidth = sizeof(Vertex) * kSceneryVertexCapacity;
+    sceneryDesc.Usage = D3D11_USAGE_DYNAMIC;
+    sceneryDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    sceneryDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(m_device->CreateBuffer(&sceneryDesc, nullptr, &m_sceneryVB))) {
+        MessageBoxW(m_hwnd, L"Could not create the trees, rocks, and river.", L"Game", MB_ICONERROR);
+        return false;
+    }
+    uploadScenery();
+    placeAtTeamSpawn();
 
     m_hotbarId[0] = 1;
     m_hotbarCount[0] = 1;
     m_hotbarId[1] = 2;
     m_hotbarCount[1] = 3;
-    m_hotbarId[2] = 3;
-    m_hotbarCount[2] = 1;
-    m_hotbarId[3] = 4;
+    m_hotbarId[2] = 0;
+    m_hotbarCount[2] = 0;
+    m_hotbarId[3] = 0;
     m_hotbarCount[3] = 0;
+    m_hotbarId[4] = 5;
+    m_hotbarCount[4] = 4;
     m_bagId[0] = 0;
     m_bagCount[0] = 0;
+    loadWeapons();
+    loadPlayerModels();
+    refillMagazines();
 
     constexpr float axis = 20.0f;
     const TerrainSupport origin = terrainSupport(0.0f, 0.0f);
@@ -1181,22 +1503,137 @@ bool GameWindow::createScene() {
     grenadeDesc.ByteWidth = sizeof(Vertex) * 1024;
     hr = FAILED(hr) ? hr : m_device->CreateBuffer(&grenadeDesc, nullptr, &m_grenadeVB);
     D3D11_BUFFER_DESC blastDesc = playerDesc;
-    blastDesc.ByteWidth = sizeof(Vertex) * 2048;
+    blastDesc.ByteWidth = sizeof(Vertex) * kBlastVertexCapacity;
     hr = FAILED(hr) ? hr : m_device->CreateBuffer(&blastDesc, nullptr, &m_blastVB);
     D3D11_BUFFER_DESC hudDesc = playerDesc;
-    hudDesc.ByteWidth = sizeof(Vertex) * 4096;
+    hudDesc.ByteWidth = sizeof(Vertex) * kHudVertexCapacity;
     hr = FAILED(hr) ? hr : m_device->CreateBuffer(&hudDesc, nullptr, &m_hudVB);
+    D3D11_BUFFER_DESC weaponDesc = playerDesc;
+    weaponDesc.ByteWidth = sizeof(Vertex) * kWeaponVertexCapacity;
+    hr = FAILED(hr) ? hr : m_device->CreateBuffer(&weaponDesc, nullptr, &m_weaponVB);
     D3D11_BUFFER_DESC blockDesc = playerDesc;
     blockDesc.ByteWidth = sizeof(Vertex) * kBlockVertexCapacity;
     hr = FAILED(hr) ? hr : m_device->CreateBuffer(&blockDesc, nullptr, &m_blockVB);
     D3D11_BUFFER_DESC outlineDesc = playerDesc;
     outlineDesc.ByteWidth = sizeof(Vertex) * kOutlineVertexCapacity;
     hr = FAILED(hr) ? hr : m_device->CreateBuffer(&outlineDesc, nullptr, &m_outlineVB);
-    if (FAILED(hr) || !m_skyVB || !m_floorVB || !m_floorIB || !m_axisVB || !m_hudVB || !m_blockVB || !m_outlineVB) {
+    D3D11_BUFFER_DESC gasDesc = playerDesc;
+    gasDesc.ByteWidth = sizeof(Vertex) * kGasVertexCapacity;
+    hr = FAILED(hr) ? hr : m_device->CreateBuffer(&gasDesc, nullptr, &m_gasVB);
+    D3D11_BUFFER_DESC rainDesc = playerDesc;
+    rainDesc.ByteWidth = sizeof(Vertex) * kRainCount * 6;
+    hr = FAILED(hr) ? hr : m_device->CreateBuffer(&rainDesc, nullptr, &m_rainVB);
+    if (FAILED(hr) || !m_skyVB || !m_floorVB || !m_floorIB || !m_axisVB || !m_hudVB || !m_blockVB || !m_outlineVB || !m_weaponVB || !m_sceneryVB || !m_gasVB || !m_rainVB) {
         MessageBoxW(m_hwnd, L"Could not create the scene geometry.", L"Game", MB_ICONERROR);
         return false;
     }
+    return createShadowResources();
+}
+
+bool GameWindow::createShadowResources() {
+    D3D11_TEXTURE2D_DESC heightDesc{};
+    heightDesc.Width = kTerrainVerts;
+    heightDesc.Height = kTerrainVerts;
+    heightDesc.MipLevels = 1;
+    heightDesc.ArraySize = 1;
+    heightDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    heightDesc.SampleDesc.Count = 1;
+    heightDesc.Usage = D3D11_USAGE_DYNAMIC;
+    heightDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    heightDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(m_device->CreateTexture2D(&heightDesc, nullptr, &m_heightTex)) ||
+        FAILED(m_device->CreateShaderResourceView(m_heightTex.Get(), nullptr, &m_heightSRV))) {
+        return false;
+    }
+    D3D11_TEXTURE3D_DESC buildDesc{};
+    buildDesc.Width = kBuildOccNX;
+    buildDesc.Height = kBuildOccNZ;
+    buildDesc.Depth = kBuildOccNY;
+    buildDesc.MipLevels = 1;
+    buildDesc.Format = DXGI_FORMAT_R8_UNORM;
+    buildDesc.Usage = D3D11_USAGE_DYNAMIC;
+    buildDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    buildDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    for (int i = 0; i < 2; ++i) {
+        if (FAILED(m_device->CreateTexture3D(&buildDesc, nullptr, &m_buildTex[i])) ||
+            FAILED(m_device->CreateShaderResourceView(m_buildTex[i].Get(), nullptr, &m_buildSRV[i]))) {
+            return false;
+        }
+    }
+    D3D11_BUFFER_DESC boxDesc{};
+    boxDesc.ByteWidth = sizeof(float) * 8 * kShadowBoxMax;
+    boxDesc.Usage = D3D11_USAGE_DYNAMIC;
+    boxDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    boxDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    boxDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    boxDesc.StructureByteStride = sizeof(float) * 4;
+    if (FAILED(m_device->CreateBuffer(&boxDesc, nullptr, &m_shadowBoxVB))) {
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC boxSRV{};
+    boxSRV.Format = DXGI_FORMAT_UNKNOWN;
+    boxSRV.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    boxSRV.Buffer.NumElements = kShadowBoxMax * 2;
+    if (FAILED(m_device->CreateShaderResourceView(m_shadowBoxVB.Get(), &boxSRV, &m_shadowBoxSRV))) {
+        return false;
+    }
+    D3D11_SAMPLER_DESC samp{};
+    samp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    samp.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(m_device->CreateSamplerState(&samp, &m_shadowSamp))) {
+        return false;
+    }
+    uploadShadows();
     return true;
+}
+
+void GameWindow::uploadShadows() {
+    if (!m_context || !m_heightTex) {
+        return;
+    }
+    ID3D11ShaderResourceView* none[4] = {};
+    m_context->PSSetShaderResources(0, 4, none);
+    float heights[kTerrainVerts * kTerrainVerts];
+    terrainFillHeights(heights);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(m_context->Map(m_heightTex.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        for (int z = 0; z < kTerrainVerts; ++z) {
+            std::memcpy(static_cast<unsigned char*>(mapped.pData) + mapped.RowPitch * z, heights + z * kTerrainVerts, sizeof(float) * kTerrainVerts);
+        }
+        m_context->Unmap(m_heightTex.Get(), 0);
+    }
+    unsigned char occ[kBuildOccNX * kBuildOccNY * kBuildOccNZ];
+    for (int b = 0; b < 2; ++b) {
+        sceneryFillBuildOcc(b, occ);
+        if (SUCCEEDED(m_context->Map(m_buildTex[b].Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            for (int y = 0; y < kBuildOccNY; ++y) {
+                for (int z = 0; z < kBuildOccNZ; ++z) {
+                    unsigned char* row = static_cast<unsigned char*>(mapped.pData) + mapped.DepthPitch * y + mapped.RowPitch * z;
+                    std::memcpy(row, occ + (y * kBuildOccNZ + z) * kBuildOccNX, kBuildOccNX);
+                }
+            }
+            m_context->Unmap(m_buildTex[b].Get(), 0);
+        }
+    }
+    float boxes[kShadowBoxMax * 6];
+    m_shadowBoxCount = sceneryFillShadowBoxes(boxes, kShadowBoxMax);
+    if (SUCCEEDED(m_context->Map(m_shadowBoxVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        float* dst = static_cast<float*>(mapped.pData);
+        for (int i = 0; i < m_shadowBoxCount; ++i) {
+            dst[i * 8 + 0] = boxes[i * 6 + 0];
+            dst[i * 8 + 1] = boxes[i * 6 + 1];
+            dst[i * 8 + 2] = boxes[i * 6 + 2];
+            dst[i * 8 + 3] = 0.0f;
+            dst[i * 8 + 4] = boxes[i * 6 + 3];
+            dst[i * 8 + 5] = boxes[i * 6 + 4];
+            dst[i * 8 + 6] = boxes[i * 6 + 5];
+            dst[i * 8 + 7] = 0.0f;
+        }
+        m_context->Unmap(m_shadowBoxVB.Get(), 0);
+    }
 }
 
 void GameWindow::releaseGpu() {
@@ -1209,6 +1646,9 @@ void GameWindow::releaseGpu() {
     m_depth.Reset();
     m_depthOn.Reset();
     m_depthOff.Reset();
+    m_depthRead.Reset();
+    m_depthOccluded.Reset();
+    m_blend.Reset();
     m_layout.Reset();
     m_rasterizer.Reset();
     m_pixelShader.Reset();
@@ -1222,11 +1662,34 @@ void GameWindow::releaseGpu() {
     m_grenadeVB.Reset();
     m_blastVB.Reset();
     m_hudVB.Reset();
+    m_weaponVB.Reset();
     m_blockVB.Reset();
     m_outlineVB.Reset();
+    m_sceneryVB.Reset();
+    m_gasVB.Reset();
+    m_rainVB.Reset();
+    m_heightSRV.Reset();
+    m_heightTex.Reset();
+    m_buildSRV[0].Reset();
+    m_buildSRV[1].Reset();
+    m_buildTex[0].Reset();
+    m_buildTex[1].Reset();
+    m_shadowBoxSRV.Reset();
+    m_shadowBoxVB.Reset();
+    m_shadowSamp.Reset();
+    releaseUiText();
+    m_uiBrush.Reset();
+    m_d2dTarget.Reset();
+    m_d2dDevice.Reset();
+    m_menuFormat.Reset();
+    m_titleFormat.Reset();
+    m_writeFactory.Reset();
+    m_d2dFactory.Reset();
     stopSound(L"walk");
     stopSound(L"land");
     stopSound(L"boom");
+    stopAutoFire();
+    dropRemotes();
     m_swap.Reset();
     m_context.Reset();
     m_device.Reset();
@@ -1245,12 +1708,14 @@ void GameWindow::resize(int width, int height) {
     }
 
     m_context->OMSetRenderTargets(0, nullptr, nullptr);
+    releaseUiText();
     m_target.Reset();
     m_depthView.Reset();
     m_depth.Reset();
     const HRESULT hr = m_swap->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, m_swapFlags);
     if (SUCCEEDED(hr)) {
         createRenderTarget();
+        createUiText();
     }
     syncSizeMenu();
     if (m_mouseLocked && GetForegroundWindow() == m_hwnd) {
@@ -1264,6 +1729,20 @@ float GameWindow::playerHeight() const {
 
 void GameWindow::updatePlayer(float dt) {
     const bool focused = GetForegroundWindow() == m_hwnd;
+    if (m_screen != GameScreen::Playing) {
+        return;
+    }
+    if (m_dead) {
+        updateDeath(dt, focused);
+        return;
+    }
+    if (matchFrozen()) {
+        m_moveBlend = 0.0f;
+        updateRevive(dt, false);
+        updateKillFeed(dt);
+        m_leaderboardOpen = focused && keyDown(VK_TAB);
+        return;
+    }
     if (m_legSlow > 0.0f) {
         m_legSlow -= dt;
         if (m_legSlow < 0.0f) {
@@ -1276,10 +1755,6 @@ void GameWindow::updatePlayer(float dt) {
             m_hitMarker = 0.0f;
         }
     }
-    if (focused && m_fullscreen && keyDown(VK_ESCAPE) && !m_lockChordHeld) {
-        setFullscreen(false);
-    }
-
     const bool lockChord = focused && keyDown(VK_SHIFT) && keyDown('M');
     if (lockChord && !m_lockChordHeld) {
         setMouseLock(!m_mouseLocked);
@@ -1305,6 +1780,42 @@ void GameWindow::updatePlayer(float dt) {
 
     const bool moving = forwardInput != 0.0f || strafeInput != 0.0f;
     m_moveBlend = moving ? 1.0f : 0.0f;
+    const float stillDx = m_playerX - m_stillX;
+    const float stillDy = m_playerY - m_stillY;
+    const float stillDz = m_playerZ - m_stillZ;
+    if (moving || jump || stillDx * stillDx + stillDy * stillDy + stillDz * stillDz > 0.0025f) {
+        m_stillTime = 0.0f;
+        m_stillX = m_playerX;
+        m_stillY = m_playerY;
+        m_stillZ = m_playerZ;
+    } else {
+        m_stillTime += dt;
+    }
+    if (m_unstuckWarn > 0.0f) {
+        m_unstuckWarn -= dt;
+        if (m_unstuckWarn < 0.0f) {
+            m_unstuckWarn = 0.0f;
+        }
+    }
+    if (moveBlocked(m_playerX, m_playerZ)) {
+        const float nudges[] = {0.12f, 0.24f, 0.40f, 0.60f};
+        bool freed = false;
+        for (float radius : nudges) {
+            for (int dir = 0; dir < 8 && !freed; ++dir) {
+                const float angle = static_cast<float>(dir) * 0.7853982f;
+                const float tryX = m_playerX + std::cos(angle) * radius;
+                const float tryZ = m_playerZ + std::sin(angle) * radius;
+                if (!moveBlocked(tryX, tryZ)) {
+                    m_playerX = tryX;
+                    m_playerZ = tryZ;
+                    freed = true;
+                }
+            }
+            if (freed) {
+                break;
+            }
+        }
+    }
     if (moving) {
         float speed = kWalkSpeed;
         if (w && (a || s || d)) {
@@ -1321,32 +1832,159 @@ void GameWindow::updatePlayer(float dt) {
         const float length = std::sqrt(moveX * moveX + moveZ * moveZ);
         if (length > 0.0f) {
             const float scale = speed * dt / length;
-            const float nextX = m_playerX + moveX * scale;
-            const float nextZ = m_playerZ + moveZ * scale;
-            float nextHeight = 0.0f;
-            const bool nextHit = groundAt(nextX, nextZ, nextHeight);
-            const bool blocked = (m_grounded && nextHit && nextHeight > m_playerY + 0.55f) ||
-                                 blockBlocksMove(nextX, m_playerY, nextZ);
-            if (!blocked) {
-                m_playerX = nextX;
-                m_playerZ = nextZ;
-                if (m_grounded) {
-                    m_walkPhase += dt * speed * 2.4f;
+            const float stepX = moveX * scale;
+            const float stepZ = moveZ * scale;
+            const int substeps = 4;
+            const float subX = stepX / static_cast<float>(substeps);
+            const float subZ = stepZ / static_cast<float>(substeps);
+            for (int sub = 0; sub < substeps; ++sub) {
+                const float nextX = m_playerX + subX;
+                const float nextZ = m_playerZ + subZ;
+                if (!moveBlocked(nextX, nextZ)) {
+                    m_playerX = nextX;
+                    m_playerZ = nextZ;
+                    continue;
                 }
+                const bool preferX = std::fabs(subX) >= std::fabs(subZ);
+                const float firstX = preferX ? m_playerX + subX : m_playerX;
+                const float firstZ = preferX ? m_playerZ : m_playerZ + subZ;
+                const float secondX = preferX ? m_playerX : m_playerX + subX;
+                const float secondZ = preferX ? m_playerZ + subZ : m_playerZ;
+                if (!moveBlocked(firstX, firstZ)) {
+                    m_playerX = firstX;
+                    m_playerZ = firstZ;
+                    continue;
+                }
+                if (!moveBlocked(secondX, secondZ)) {
+                    m_playerX = secondX;
+                    m_playerZ = secondZ;
+                    continue;
+                }
+                const float slideLen = std::sqrt(subX * subX + subZ * subZ);
+                if (slideLen <= 0.0001f) {
+                    break;
+                }
+                const float perpX = -subZ / slideLen;
+                const float perpZ = subX / slideLen;
+                const float leftX = m_playerX + perpX * slideLen;
+                const float leftZ = m_playerZ + perpZ * slideLen;
+                const float rightX = m_playerX - perpX * slideLen;
+                const float rightZ = m_playerZ - perpZ * slideLen;
+                const bool leftFree = !moveBlocked(leftX, leftZ);
+                const bool rightFree = !moveBlocked(rightX, rightZ);
+                if (leftFree && rightFree) {
+                    const float leftDot = (leftX - nextX) * (leftX - nextX) + (leftZ - nextZ) * (leftZ - nextZ);
+                    const float rightDot = (rightX - nextX) * (rightX - nextX) + (rightZ - nextZ) * (rightZ - nextZ);
+                    if (leftDot <= rightDot) {
+                        m_playerX = leftX;
+                        m_playerZ = leftZ;
+                    } else {
+                        m_playerX = rightX;
+                        m_playerZ = rightZ;
+                    }
+                } else if (leftFree) {
+                    m_playerX = leftX;
+                    m_playerZ = leftZ;
+                } else if (rightFree) {
+                    m_playerX = rightX;
+                    m_playerZ = rightZ;
+                } else {
+                    break;
+                }
+            }
+            if (m_grounded) {
+                m_walkPhase += dt * speed * 2.4f;
             }
         }
     }
+    updateRecoil(dt);
 
     const bool tab = focused && keyDown(VK_TAB);
-    if (tab && !m_tabHeld) {
-        m_inventoryOpen = !m_inventoryOpen;
-    }
+    m_leaderboardOpen = tab;
+    m_inventoryOpen = false;
     m_tabHeld = tab;
+    const bool eKey = focused && keyDown('E');
+    updateRevive(dt, eKey && !m_dead && !m_loadoutOpen && !matchFrozen());
+    m_eHeld = eKey;
+    const bool bKey = focused && keyDown('B');
+    if (bKey && !m_bHeld) {
+        setLoadoutOpen(!m_loadoutOpen);
+    }
+    m_bHeld = bKey;
+    const bool uKey = focused && keyDown('U');
+    if (uKey && !m_uHeld && m_mortarReady && !m_loadoutOpen && !m_inventoryOpen) {
+        if (m_mortarAiming) {
+            fireMortar();
+        } else {
+            m_mortarAiming = true;
+            m_gasAiming = false;
+            m_fireAiming = false;
+            updateMortarAim();
+        }
+    }
+    m_uHeld = uKey;
+    if (m_mortarAiming) {
+        updateMortarAim();
+    }
+    updateMortar(dt);
+    const bool yKey = focused && keyDown('Y');
+    if (yKey && !m_yHeld && m_gasReady && !m_loadoutOpen && !m_inventoryOpen) {
+        if (m_gasAiming) {
+            fireGas();
+        } else {
+            m_gasAiming = true;
+            m_mortarAiming = false;
+            m_fireAiming = false;
+            updateGasAim();
+        }
+    }
+    m_yHeld = yKey;
+    if (m_gasAiming) {
+        updateGasAim();
+    }
+    const bool gKey = focused && keyDown('G');
+    if (gKey && !m_gHeld && !m_loadoutOpen && !m_inventoryOpen) {
+        m_gasMask = !m_gasMask;
+    }
+    m_gHeld = gKey;
+    updateGas(dt);
+    const bool hKey = focused && keyDown('H');
+    if (hKey && !m_hHeld && m_fireReady && !m_loadoutOpen && !m_inventoryOpen) {
+        if (m_fireAiming) {
+            fireFireBomb();
+        } else {
+            m_fireAiming = true;
+            m_mortarAiming = false;
+            m_gasAiming = false;
+            updateFireAim();
+        }
+    }
+    m_hHeld = hKey;
+    if (m_fireAiming) {
+        updateFireAim();
+    }
+    updateFire(dt);
+    updateBirds(dt);
+    updateKillFeed(dt);
+    if (m_loadoutOpen) {
+        m_loadoutSpin += dt * 0.8f;
+    }
+    const bool rKey = focused && keyDown('R');
+    if (rKey && !m_rHeld && !m_loadoutOpen && !m_inventoryOpen && m_hotbarId[m_hotbar] == 1) {
+        startReload();
+    }
+    m_rHeld = rKey;
+    const bool autoHeld = m_useHeld && !m_loadoutOpen && m_hotbarId[m_hotbar] == 1 && weaponDef(m_weaponIndex).automatic && m_health > 0.0f && m_reloadLeft <= 0.0f;
+    if (autoHeld) {
+        fireRifle();
+    } else if (m_autoSound) {
+        stopAutoFire();
+    }
     for (int i = 0; i < 6; ++i) {
         const bool held = focused && keyDown('1' + i);
         if (held && !m_hotbarHeld[i]) {
             m_hotbar = i;
-            m_aiming = m_looking && m_hotbarId[m_hotbar] == 1;
+            m_aiming = m_looking && m_hotbarId[m_hotbar] == 1 && !m_dead;
         }
         m_hotbarHeld[i] = held;
     }
@@ -1354,11 +1992,21 @@ void GameWindow::updatePlayer(float dt) {
     const bool walking = moving && m_grounded && focused;
     if (walking && !m_walkingSound) {
         playSoundFile(L"walking-sound.mp3", L"walk", true, 2, m_playerX, m_playerY, m_playerZ, false);
+        sendWorldSound(0, m_playerX, m_playerY, m_playerZ);
         m_walkingSound = true;
     } else if (!walking && m_walkingSound) {
         stopSound(L"walk");
+        sendWorldSound(1, m_playerX, m_playerY, m_playerZ);
         m_walkingSound = false;
     }
+    m_animTime += dt;
+    if (m_shootAnim > 0.0f) {
+        m_shootAnim -= dt;
+        if (m_shootAnim < 0.0f) {
+            m_shootAnim = 0.0f;
+        }
+    }
+    updateRemoteSounds();
 
     if (jump && !m_jumpHeld && m_grounded) {
         m_velY = kJumpSpeed;
@@ -1370,14 +2018,30 @@ void GameWindow::updatePlayer(float dt) {
     m_playerY += m_velY * dt;
 
     float groundHeight = 0.0f;
-    const bool groundHit = groundAt(m_playerX, m_playerZ, groundHeight);
-    if (groundHit && m_playerY <= groundHeight) {
-        m_playerY = groundHeight;
-        m_velY = 0.0f;
-        m_grounded = true;
-    } else if (m_grounded && groundHit && m_velY <= 0.0f && m_playerY - groundHeight < 0.35f) {
-        m_playerY = groundHeight;
-        m_velY = 0.0f;
+    const bool groundHit = standAt(m_playerX, m_playerZ, m_playerY, groundHeight);
+    if (groundHit) {
+        const float delta = groundHeight - m_playerY;
+        const bool stepping = m_grounded && m_velY <= 0.2f;
+        if (stepping && delta > 0.001f && delta <= kMaxSmoothStep) {
+            const float rise = kStepClimbSpeed * dt;
+            m_playerY += delta < rise ? delta : rise;
+            m_velY = 0.0f;
+            m_grounded = true;
+        } else if (stepping && delta < -0.001f && delta >= -kMaxSmoothStep) {
+            const float drop = kStepDropSpeed * dt;
+            m_playerY += -delta < drop ? delta : -drop;
+            m_velY = 0.0f;
+            m_grounded = true;
+        } else if (m_playerY <= groundHeight) {
+            m_playerY = groundHeight;
+            m_velY = 0.0f;
+            m_grounded = true;
+        } else if (m_grounded && m_velY <= 0.0f && m_playerY - groundHeight < 0.08f) {
+            m_playerY = groundHeight;
+            m_velY = 0.0f;
+        } else {
+            m_grounded = false;
+        }
     } else {
         m_grounded = false;
     }
@@ -1418,15 +2082,70 @@ void GameWindow::setMouseLock(bool locked) {
         m_lookCursor.x = (topLeft.x + bottomRight.x) / 2;
         m_lookCursor.y = (topLeft.y + bottomRight.y) / 2;
         SetCursorPos(m_lookCursor.x, m_lookCursor.y);
-        if (!m_looking) {
-            ShowCursor(FALSE);
-        }
+        syncMenuCursor();
     } else {
         ClipCursor(nullptr);
-        if (!m_looking) {
-            ShowCursor(TRUE);
-        }
+        syncMenuCursor();
     }
+}
+
+bool GameWindow::frontEndOpen() const {
+    return m_screen != GameScreen::Playing;
+}
+
+bool GameWindow::menuCursorWanted() const {
+    if (frontEndOpen() || m_dead || m_loadoutOpen || m_inventoryOpen || m_menuLoop) {
+        return true;
+    }
+    if (m_audioHwnd && IsWindowVisible(m_audioHwnd)) {
+        return true;
+    }
+    if (m_aimHwnd && IsWindowVisible(m_aimHwnd)) {
+        return true;
+    }
+    if (m_netHwnd && IsWindowVisible(m_netHwnd)) {
+        return true;
+    }
+    if (m_nameHwnd && IsWindowVisible(m_nameHwnd)) {
+        return true;
+    }
+    if (m_devPassHwnd && IsWindowVisible(m_devPassHwnd)) {
+        return true;
+    }
+    if (m_devMenuHwnd && IsWindowVisible(m_devMenuHwnd)) {
+        return true;
+    }
+    if (m_memoryHwnd && IsWindowVisible(m_memoryHwnd)) {
+        return true;
+    }
+    return !m_looking && !m_mouseLocked;
+}
+
+void GameWindow::setCursorHidden(bool hidden) {
+    if (hidden == m_cursorHidden) {
+        return;
+    }
+    m_cursorHidden = hidden;
+    ShowCursor(hidden ? FALSE : TRUE);
+}
+
+void GameWindow::syncMenuCursor() {
+    if (menuCursorWanted()) {
+        ClipCursor(nullptr);
+        setCursorHidden(false);
+        return;
+    }
+    if (m_mouseLocked && m_hwnd && GetForegroundWindow() == m_hwnd) {
+        RECT client{};
+        GetClientRect(m_hwnd, &client);
+        POINT topLeft{client.left, client.top};
+        POINT bottomRight{client.right, client.bottom};
+        ClientToScreen(m_hwnd, &topLeft);
+        ClientToScreen(m_hwnd, &bottomRight);
+        RECT clip{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+        ClipCursor(&clip);
+    }
+    setCursorHidden(m_looking || m_mouseLocked);
 }
 
 void GameWindow::writePlayerModel() {
@@ -1442,14 +2161,54 @@ void GameWindow::writePlayerModel() {
     pose.grounded = m_grounded;
     pose.digBlend = m_digTime > 0.0f ? 1.0f : 0.0f;
     pose.digPhase = m_digPhase;
+    pose.team = m_team;
+    pose.animTime = m_animTime;
+    pose.shootBlend = m_shootAnim > 0.0f ? (m_shootAnim / 0.28f) : 0.0f;
+    pose.ragdoll = m_dead;
+    pose.ragdollTime = m_dead ? m_deathTime : 0.0f;
+    if (m_dead) {
+        pose.x = m_playerX;
+        pose.y = m_playerY;
+        pose.z = m_playerZ;
+        pose.yaw = m_yaw;
+        pose.moveBlend = 0.0f;
+        pose.shootBlend = 0.0f;
+        pose.grounded = true;
+    }
 
-    Vertex verts[kPlayerVertexCapacity];
-    m_playerCount = buildPlayerMesh(pose, verts, kPlayerVertexCapacity);
+    std::vector<Vertex> verts(kPlayerVertexCapacity);
+    m_playerCount = buildPlayerMesh(pose, verts.data(), kPlayerVertexCapacity);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        std::memcpy(mapped.pData, verts, sizeof(Vertex) * m_playerCount);
+        std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * m_playerCount);
         m_context->Unmap(m_playerVB.Get(), 0);
     }
+}
+
+void GameWindow::uploadScenery() {
+    if (!m_sceneryVB || !m_context) {
+        return;
+    }
+    std::vector<Vertex> sceneryVerts(kSceneryVertexCapacity);
+    scenerySetWeather(m_weather);
+    sceneryBuildMesh(sceneryVerts.data(), kSceneryVertexCapacity, m_sceneryCount);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(m_context->Map(m_sceneryVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        if (m_sceneryCount > 0) {
+            std::memcpy(mapped.pData, sceneryVerts.data(), sizeof(Vertex) * m_sceneryCount);
+        }
+        m_context->Unmap(m_sceneryVB.Get(), 0);
+    }
+    uploadShadows();
+}
+
+void GameWindow::placeAtTeamSpawn() {
+    m_playerX = m_team == kTeamRed ? kRedSpawnX : kBlueSpawnX;
+    m_playerZ = m_team == kTeamRed ? kRedSpawnZ : kBlueSpawnZ;
+    m_yaw = m_team == kTeamRed ? -2.3561945f : 0.7853982f;
+    float spawnHeight = 0.0f;
+    m_playerY = groundAt(m_playerX, m_playerZ, spawnHeight) ? spawnHeight : 0.0f;
+    m_velY = 0.0f;
 }
 
 void GameWindow::uploadTerrain() {
@@ -1476,10 +2235,11 @@ void GameWindow::uploadTerrain() {
         std::memcpy(mapped.pData, m_terrainIndices.data(), sizeof(std::uint32_t) * indexCount);
         m_context->Unmap(m_floorIB.Get(), 0);
     }
+    uploadShadows();
 }
 
 void GameWindow::useSelected() {
-    if (m_inventoryOpen) {
+    if (m_dead || matchFrozen() || m_inventoryOpen || m_loadoutOpen) {
         return;
     }
     if (m_hotbarId[m_hotbar] == 1) {
@@ -1491,11 +2251,13 @@ void GameWindow::useSelected() {
         return;
     }
     if (m_hotbarId[m_hotbar] == 3) {
-        digShovel();
         return;
     }
     if (m_hotbarId[m_hotbar] == 4) {
-        placeBlock();
+        return;
+    }
+    if (m_hotbarId[m_hotbar] == 5) {
+        useBandage();
     }
 }
 
@@ -1553,7 +2315,90 @@ bool GameWindow::groundAt(float x, float z, float& height) const {
             }
         }
     }
+    float rockHeight = height;
+    if (scenerySupport(x, z, rockHeight) && (!hit || rockHeight > height)) {
+        height = rockHeight;
+        hit = true;
+    }
     return hit;
+}
+
+bool GameWindow::standAt(float x, float z, float feetY, float& height) const {
+    bool hit = groundAt(x, z, height);
+    float buildingHeight = height;
+    if (buildingSupport(x, z, feetY, buildingHeight) && (!hit || buildingHeight > height)) {
+        height = buildingHeight;
+        hit = true;
+    }
+    return hit;
+}
+
+bool GameWindow::moveBlocked(float x, float z) const {
+    const float edge = kTerrainHalf - 0.7f;
+    if (x < -edge || x > edge || z < -edge || z > edge) {
+        return true;
+    }
+    float nextHeight = 0.0f;
+    const bool nextHit = standAt(x, z, m_playerY, nextHeight);
+    if (m_grounded && nextHit && nextHeight > m_playerY + 0.85f) {
+        return true;
+    }
+    return blockBlocksMove(x, m_playerY, z) || sceneryBlocksMove(x, m_playerY, z);
+}
+
+void GameWindow::applyRecoil() {
+    const WeaponDef& weapon = weaponDef(m_weaponIndex);
+    if (weapon.automatic) {
+        m_recoilRecover = 0.0f;
+        m_recoilPitch += 0.016f;
+        if (m_recoilPitch > 0.22f) {
+            m_recoilPitch = 0.22f;
+        }
+        m_recoilYaw += (m_recoilShots & 1) ? 0.0055f : -0.0055f;
+        if (m_recoilYaw > 0.05f) {
+            m_recoilYaw = 0.05f;
+        }
+        if (m_recoilYaw < -0.05f) {
+            m_recoilYaw = -0.05f;
+        }
+        ++m_recoilShots;
+        return;
+    }
+    m_recoilFrom = weapon.sniper ? 0.090f : 0.048f;
+    m_recoilYawFrom = 0.0f;
+    m_recoilPitch = m_recoilFrom;
+    m_recoilYaw = 0.0f;
+    m_recoilRecover = 1.0f;
+}
+
+void GameWindow::updateRecoil(float dt) {
+    if (m_recoilRecover > 0.0f) {
+        m_recoilRecover -= dt;
+        float left = m_recoilRecover;
+        if (left < 0.0f) {
+            left = 0.0f;
+        }
+        const float t = left;
+        const float ease = t * t * (3.0f - 2.0f * t);
+        m_recoilPitch = m_recoilFrom * ease;
+        m_recoilYaw = m_recoilYawFrom * ease;
+        if (m_recoilRecover <= 0.0f) {
+            m_recoilRecover = 0.0f;
+            m_recoilPitch = 0.0f;
+            m_recoilYaw = 0.0f;
+        }
+        return;
+    }
+    if (m_recoilPitch > 0.0f) {
+        m_recoilPitch -= dt * 0.10f;
+        if (m_recoilPitch < 0.0f) {
+            m_recoilPitch = 0.0f;
+        }
+    }
+    m_recoilYaw *= 1.0f - dt * 3.5f;
+    if (std::fabs(m_recoilYaw) < 0.0004f) {
+        m_recoilYaw = 0.0f;
+    }
 }
 
 bool GameWindow::blockBlocksMove(float x, float feetY, float z) const {
@@ -1565,7 +2410,7 @@ bool GameWindow::blockBlocksMove(float x, float feetY, float z) const {
         if (head <= block.y + 0.02f) {
             continue;
         }
-        if (feetY + 0.55f >= block.y + kBlockHeight) {
+        if (feetY + 0.85f >= block.y + kBlockHeight) {
             continue;
         }
         float rightX, rightZ, forwardX, forwardZ;
@@ -1730,6 +2575,70 @@ void GameWindow::writeBlocks() {
             outline[outlineCount++] = {b[0], b[1] + 0.01f, b[2], 0.95f, 0.92f, 0.35f};
         }
     }
+    if (m_mortarAiming) {
+        const int segs = 8;
+        const float x0 = m_mortarX - kMortarHalf;
+        const float x1 = m_mortarX + kMortarHalf;
+        const float z0 = m_mortarZ - kMortarHalf;
+        const float z1 = m_mortarZ + kMortarHalf;
+        auto groundY = [&](float x, float z) {
+            float height = m_mortarY;
+            standAt(x, z, m_mortarY + 2.0f, height);
+            return height + 0.08f;
+        };
+        for (int i = 0; i < segs && outlineCount + 8 <= kOutlineVertexCapacity; ++i) {
+            const float t0 = static_cast<float>(i) / static_cast<float>(segs);
+            const float t1 = static_cast<float>(i + 1) / static_cast<float>(segs);
+            const float ax = x0 + (x1 - x0) * t0;
+            const float bx = x0 + (x1 - x0) * t1;
+            const float az = z0 + (z1 - z0) * t0;
+            const float bz = z0 + (z1 - z0) * t1;
+            outline[outlineCount++] = {ax, groundY(ax, z0), z0, 0.95f, 0.12f, 0.10f};
+            outline[outlineCount++] = {bx, groundY(bx, z0), z0, 0.95f, 0.12f, 0.10f};
+            outline[outlineCount++] = {ax, groundY(ax, z1), z1, 0.95f, 0.12f, 0.10f};
+            outline[outlineCount++] = {bx, groundY(bx, z1), z1, 0.95f, 0.12f, 0.10f};
+            outline[outlineCount++] = {x0, groundY(x0, az), az, 0.95f, 0.12f, 0.10f};
+            outline[outlineCount++] = {x0, groundY(x0, bz), bz, 0.95f, 0.12f, 0.10f};
+            outline[outlineCount++] = {x1, groundY(x1, az), az, 0.95f, 0.12f, 0.10f};
+            outline[outlineCount++] = {x1, groundY(x1, bz), bz, 0.95f, 0.12f, 0.10f};
+        }
+    }
+    if (m_gasAiming) {
+        const int segs = 16;
+        auto groundY = [&](float x, float z) {
+            float height = m_gasAimY;
+            standAt(x, z, m_gasAimY + 2.0f, height);
+            return height + 0.08f;
+        };
+        for (int i = 0; i < segs && outlineCount + 2 <= kOutlineVertexCapacity; ++i) {
+            const float a0 = static_cast<float>(i) / static_cast<float>(segs) * 6.2831853f;
+            const float a1 = static_cast<float>(i + 1) / static_cast<float>(segs) * 6.2831853f;
+            const float x0 = m_gasAimX + std::cos(a0) * 1.4f;
+            const float z0 = m_gasAimZ + std::sin(a0) * 1.4f;
+            const float x1 = m_gasAimX + std::cos(a1) * 1.4f;
+            const float z1 = m_gasAimZ + std::sin(a1) * 1.4f;
+            outline[outlineCount++] = {x0, groundY(x0, z0), z0, 0.95f, 0.86f, 0.16f};
+            outline[outlineCount++] = {x1, groundY(x1, z1), z1, 0.95f, 0.86f, 0.16f};
+        }
+    }
+    if (m_fireAiming) {
+        const int segs = 20;
+        auto groundY = [&](float x, float z) {
+            float height = m_fireAimY;
+            standAt(x, z, m_fireAimY + 2.0f, height);
+            return height + 0.08f;
+        };
+        for (int i = 0; i < segs && outlineCount + 2 <= kOutlineVertexCapacity; ++i) {
+            const float a0 = static_cast<float>(i) / static_cast<float>(segs) * 6.2831853f;
+            const float a1 = static_cast<float>(i + 1) / static_cast<float>(segs) * 6.2831853f;
+            const float x0 = m_fireAimX + std::cos(a0) * kFireRadius;
+            const float z0 = m_fireAimZ + std::sin(a0) * kFireRadius;
+            const float x1 = m_fireAimX + std::cos(a1) * kFireRadius;
+            const float z1 = m_fireAimZ + std::sin(a1) * kFireRadius;
+            outline[outlineCount++] = {x0, groundY(x0, z0), z0, 0.98f, 0.38f, 0.08f};
+            outline[outlineCount++] = {x1, groundY(x1, z1), z1, 0.98f, 0.38f, 0.08f};
+        }
+    }
     m_outlineCount = outlineCount;
     if (outlineCount > 0) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1741,56 +2650,572 @@ void GameWindow::writeBlocks() {
 }
 
 void GameWindow::fireRifle() {
-    if (m_bolt > 0.0f) {
+    if (m_dead || matchFrozen() || m_bolt > 0.0f || m_reloadLeft > 0.0f) {
+        return;
+    }
+    if (m_mag[m_weaponIndex] <= 0) {
+        startReload();
         return;
     }
     float ox, oy, oz, dx, dy, dz;
     aimRay(ox, oy, oz, dx, dy, dz);
+    applyGunSpread(dx, dy, dz);
     const float sx = ox + dx * 1.4f;
     const float sy = oy + dy * 1.4f;
     const float sz = oz + dz * 1.4f;
-    const float vx = dx * 82.0f;
-    const float vy = dy * 82.0f;
-    const float vz = dz * 82.0f;
-    spawnShot(m_playerId, sx, sy, sz, vx, vy, vz);
-    m_bolt = 1.15f;
-    playSoundFile(L"pistol-shot.mp3", L"shot", false, 1, m_playerX, m_playerY, m_playerZ, false);
-    sendShot(sx, sy, sz, vx, vy, vz);
+    const bool hitscan = weaponDef(m_weaponIndex).hitscan;
+    const float speed = hitscan ? 420.0f : 82.0f;
+    const float vx = dx * speed;
+    const float vy = dy * speed;
+    const float vz = dz * speed;
+    if (hitscan) {
+        fireHitscan(ox, oy, oz, dx, dy, dz);
+        spawnShot(0, sx, sy, sz, vx, vy, vz);
+    } else {
+        spawnShot(m_playerId, sx, sy, sz, vx, vy, vz);
+    }
+    --m_mag[m_weaponIndex];
+    m_bolt = weaponDef(m_weaponIndex).fireDelay;
+    noteCombat();
+    const float volume = currentShotVolume();
+    const bool automatic = weaponDef(m_weaponIndex).automatic;
+    if (automatic) {
+        if (!m_autoSound) {
+            playSoundFile(L"automatic_gun.mp3", L"autoshot", true, 1, m_playerX, m_playerY, m_playerZ, false, volume);
+            m_autoSound = true;
+        } else {
+            setSoundVolume(L"autoshot", 1, m_playerX, m_playerY, m_playerZ, false, volume);
+        }
+    } else {
+        playSoundFile(L"pistol-shot.mp3", L"shot", false, 1, m_playerX, m_playerY, m_playerZ, false, volume);
+    }
+    sendShot(sx, sy, sz, vx, vy, vz, volume, automatic);
+    applyRecoil();
+    m_shootAnim = 0.28f;
+    if (m_mag[m_weaponIndex] <= 0) {
+        startReload();
+    }
 }
 
-void GameWindow::aimRay(float& ox, float& oy, float& oz, float& dx, float& dy, float& dz) const {
-    const float pitchSin = std::sin(m_pitch);
-    const float pitchCos = std::cos(m_pitch);
-    const float yawSin = std::sin(m_yaw);
-    const float yawCos = std::cos(m_yaw);
+void GameWindow::applyShotHit(int remote, int part, float hitX, float hitY, float hitZ, bool headshotKill) {
+    if (remoteIsTeammate(remote)) {
+        return;
+    }
+    float damage = part == 1 ? (headshotKill ? 100.0f : 80.0f) : 28.0f;
+    if (weaponDef(m_weaponIndex).automatic) {
+        damage = part == 1 ? 34.0f : 17.0f;
+    }
+    sendDamage(m_remoteId[remote], damage, part, hitX, hitY, hitZ);
+    const float before = m_remoteHealth[remote];
+    m_remoteHealth[remote] -= damage;
+    if (m_remoteHealth[remote] < 0.0f) {
+        m_remoteHealth[remote] = 0.0f;
+    }
+    if (before > 0.0f && m_remoteHealth[remote] <= 0.0f) {
+        ++m_kills;
+        noteKillstreak();
+        awardTeamKill();
+        noteKill(m_remoteId[remote], m_weaponIndex);
+    }
+    spawnBlood(hitX, hitY, hitZ);
+    playSoundFile(L"minecraft_hit_soundmp3converter_WmKv8sp.mp3", L"hit", false, 1, m_playerX, m_playerY, m_playerZ, true);
+    sendWorldSound(8, hitX, hitY, hitZ);
+    m_hitMarker = 0.18f;
+}
+
+void GameWindow::fireHitscan(float ox, float oy, float oz, float dx, float dy, float dz) {
+    const float range = 400.0f;
+    float blockDist = range;
+    for (float t = 0.12f; t <= range; t += 0.12f) {
+        const float x = ox + dx * t;
+        const float y = oy + dy * t;
+        const float z = oz + dz * t;
+        float groundHeight = 0.0f;
+        if (y < -40.0f || (groundAt(x, z, groundHeight) && y <= groundHeight)) {
+            blockDist = t;
+            break;
+        }
+        bool hitBlock = false;
+        for (const PlaceBlock& block : m_blocks) {
+            if (pointInBlock(block, x, y, z)) {
+                hitBlock = true;
+                break;
+            }
+        }
+        if (hitBlock || sceneryBlocksShot(x, y, z)) {
+            blockDist = t;
+            break;
+        }
+    }
+
+    const float endX = ox + dx * blockDist;
+    const float endY = oy + dy * blockDist;
+    const float endZ = oz + dz * blockDist;
+    int bestRemote = -1;
+    int bestPart = 0;
+    float bestDist = blockDist;
+    float bestX = endX;
+    float bestY = endY;
+    float bestZ = endZ;
+    for (int remote = 0; remote < kMaxRemotes; ++remote) {
+        if (!m_remoteLive[remote] || m_remoteId[remote] == m_playerId || m_remoteHealth[remote] <= 0.0f || remoteIsTeammate(remote)) {
+            continue;
+        }
+        int part = 0;
+        float hitX = endX;
+        float hitY = endY;
+        float hitZ = endZ;
+        if (!segmentHitsPlayer(ox, oy, oz, endX, endY, endZ, m_remoteX[remote], m_remoteY[remote], m_remoteZ[remote], m_remoteYaw[remote], 1.0f, part, hitX, hitY, hitZ)) {
+            continue;
+        }
+        const float hx = hitX - ox;
+        const float hy = hitY - oy;
+        const float hz = hitZ - oz;
+        const float dist = std::sqrt(hx * hx + hy * hy + hz * hz);
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestRemote = remote;
+            bestPart = part;
+            bestX = hitX;
+            bestY = hitY;
+            bestZ = hitZ;
+        }
+    }
+    int bestDummy = -1;
+    for (int dummy = 0; dummy < kDummyMax; ++dummy) {
+        if (!m_dummyLive[dummy] || m_dummyHealth[dummy] <= 0.0f || dummyIsTeammate(dummy)) {
+            continue;
+        }
+        int part = 0;
+        float hitX = endX;
+        float hitY = endY;
+        float hitZ = endZ;
+        if (!segmentHitsPlayer(ox, oy, oz, endX, endY, endZ, m_dummyX[dummy], m_dummyY[dummy], m_dummyZ[dummy], m_dummyYaw[dummy], 1.0f, part, hitX, hitY, hitZ)) {
+            continue;
+        }
+        const float hx = hitX - ox;
+        const float hy = hitY - oy;
+        const float hz = hitZ - oz;
+        const float dist = std::sqrt(hx * hx + hy * hy + hz * hz);
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestRemote = -1;
+            bestDummy = dummy;
+            bestPart = part;
+            bestX = hitX;
+            bestY = hitY;
+            bestZ = hitZ;
+        }
+    }
+    if (bestRemote >= 0) {
+        applyShotHit(bestRemote, bestPart, bestX, bestY, bestZ, true);
+    } else if (bestDummy >= 0) {
+        applyDummyHit(bestDummy, bestPart, bestX, bestY, bestZ, true);
+    }
+}
+
+void GameWindow::stopAutoFire() {
+    if (m_autoSound) {
+        stopSound(L"autoshot");
+        m_autoSound = false;
+    }
+}
+
+bool GameWindow::rifleAiming() const {
+    return m_aiming && m_hotbarId[m_hotbar] == 1 && !weaponDef(m_weaponIndex).sniper;
+}
+
+void GameWindow::applyGunSpread(float& dx, float& dy, float& dz) const {
+    const WeaponDef& weapon = weaponDef(m_weaponIndex);
+    if (weapon.sniper && m_aiming) {
+        return;
+    }
+    float spread = 0.025f;
+    if (weapon.pistol) {
+        spread = 0.021f;
+    } else if (weapon.sniper) {
+        spread = 0.014f;
+    } else if (weapon.automatic) {
+        spread = 0.030f;
+    }
+    if (m_aiming) {
+        spread *= 0.28f;
+    }
+    if (m_moveBlend > 0.05f) {
+        spread *= 1.35f;
+    }
+    if (!m_grounded) {
+        spread *= 1.55f;
+    }
+    unsigned rx = 0;
+    unsigned ry = 0;
+    rand_s(&rx);
+    rand_s(&ry);
+    const float yawOff = (static_cast<float>(rx % 2001) / 1000.0f - 1.0f) * spread;
+    const float pitchOff = (static_cast<float>(ry % 2001) / 1000.0f - 1.0f) * spread;
+    const float yaw = std::atan2(dx, dz) + yawOff;
+    float pitch = std::asin(dy > 1.0f ? 1.0f : (dy < -1.0f ? -1.0f : dy)) + pitchOff;
+    if (pitch > 1.2f) {
+        pitch = 1.2f;
+    }
+    if (pitch < -1.2f) {
+        pitch = -1.2f;
+    }
+    const float cp = std::cos(pitch);
+    dx = std::sin(yaw) * cp;
+    dy = std::sin(pitch);
+    dz = std::cos(yaw) * cp;
+}
+
+float GameWindow::currentShotVolume() const {
+    return weaponDef(m_weaponIndex).volume;
+}
+
+void GameWindow::loadWeapons() {
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    wchar_t* slash = wcsrchr(exe, L'\\');
+    if (slash) {
+        slash[1] = L'\0';
+    }
+    for (int i = 0; i < kWeaponCount; ++i) {
+        wchar_t path[MAX_PATH] = {};
+        swprintf_s(path, L"%sweapon_models\\exported\\%s", exe, weaponDef(i).file);
+        const float length = weaponDef(i).pistol ? 0.38f : 0.78f;
+        loadWeaponMesh(path, length, m_weaponMesh[i], kMeshGun);
+    }
+    m_optic = -1;
+    m_silencer = -1;
+}
+
+void GameWindow::setLoadoutOpen(bool open) {
+    m_loadoutOpen = open;
+    m_useHeld = false;
+    stopAutoFire();
+    if (open) {
+        m_looking = false;
+        m_aiming = false;
+        ReleaseCapture();
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        ScreenToClient(m_hwnd, &cursor);
+        m_loadoutMouseX = cursor.x;
+        m_loadoutMouseY = cursor.y;
+        syncMenuCursor();
+    } else {
+        syncMenuCursor();
+    }
+}
+
+void GameWindow::clickLoadout(int x, int y) {
+    const float width = static_cast<float>(m_clientW);
+    const float height = static_cast<float>(m_clientH);
+    const float cardW = 148.0f;
+    const float cardH = 78.0f;
+    const float gridX = 28.0f;
+    const float gridY = 78.0f;
+    for (int i = 0; i < kWeaponCount; ++i) {
+        const int col = i % 3;
+        const int row = i / 3;
+        const float cx = gridX + static_cast<float>(col) * (cardW + 10.0f);
+        const float cy = gridY + static_cast<float>(row) * (cardH + 10.0f);
+        if (x >= cx && x <= cx + cardW && y >= cy && y <= cy + cardH) {
+            m_weaponIndex = i;
+            m_hotbar = 0;
+            m_optic = -1;
+            m_silencer = -1;
+            m_reloadLeft = 0.0f;
+            stopSound(L"reload");
+            return;
+        }
+    }
+    const float equipX = width * 0.5f - 110.0f;
+    if (x >= equipX && x <= equipX + 220.0f && y >= height - 168.0f && y <= height - 132.0f) {
+        m_hotbar = 0;
+        setLoadoutOpen(false);
+    }
+}
+
+void GameWindow::writeWeapons() {
+    std::vector<Vertex> verts(kWeaponVertexCapacity);
+    unsigned count = 0;
+    auto appendMesh = [&](const WeaponMesh& mesh, float ox, float oy, float oz, float rx, float ry, float rz, float ux, float uy, float uz, float fx, float fy, float fz, float scale) {
+        for (const Vertex& src : mesh.verts) {
+            if (count >= kWeaponVertexCapacity) {
+                return;
+            }
+            const float lx = src.x * scale;
+            const float ly = src.y * scale;
+            const float lz = src.z * scale;
+            verts[count++] = {
+                ox + rx * lx + ux * ly + fx * lz,
+                oy + ry * lx + uy * ly + fy * lz,
+                oz + rz * lx + uz * ly + fz * lz,
+                src.r, src.g, src.b};
+        }
+    };
+
+    float weaponPitch = m_pitch + m_recoilPitch;
+    if (weaponPitch > 1.15f) {
+        weaponPitch = 1.15f;
+    }
+    if (weaponPitch < -0.85f) {
+        weaponPitch = -0.85f;
+    }
+    const float pitchSin = std::sin(weaponPitch);
+    const float pitchCos = std::cos(weaponPitch);
+    const float yawSin = std::sin(m_yaw + m_recoilYaw);
+    const float yawCos = std::cos(m_yaw + m_recoilYaw);
+    float fx = yawSin * pitchCos;
+    float fy = pitchSin;
+    float fz = yawCos * pitchCos;
+    float rx = yawCos;
+    float ry = 0.0f;
+    float rz = -yawSin;
+    float ux = fy * rz - fz * ry;
+    float uy = fz * rx - fx * rz;
+    float uz = fx * ry - fy * rx;
+
+    if (m_loadoutOpen) {
+        const float spin = m_loadoutSpin;
+        const float cs = std::cos(spin);
+        const float ss = std::sin(spin);
+        float eyeX = 0.0f, eyeY = 0.0f, eyeZ = 0.0f, fwdX = 0.0f, fwdY = 0.0f, fwdZ = 0.0f, rightX = 0.0f, rightZ = 0.0f, fov = 0.0f;
+        viewPose(eyeX, eyeY, eyeZ, fwdX, fwdY, fwdZ, rightX, rightZ, fov);
+        const float originX = eyeX + fwdX * 1.15f;
+        const float originY = eyeY + fwdY * 1.15f - 0.04f;
+        const float originZ = eyeZ + fwdZ * 1.15f;
+        const float pfx = cs;
+        const float pfz = ss;
+        const float prx = ss;
+        const float prz = -cs;
+        const WeaponMesh& gun = m_weaponMesh[m_weaponIndex];
+        appendMesh(gun, originX, originY, originZ, prx, 0.0f, prz, 0.0f, 1.0f, 0.0f, pfx, 0.0f, pfz, 1.55f);
+    } else if (m_hotbarId[m_hotbar] == 1 && !(m_firstPerson && m_aiming && weaponDef(m_weaponIndex).sniper)) {
+        float handX = m_playerX + rx * 0.22f + fx * 0.28f;
+        float handY = m_playerY + playerHeight() * 0.58f + fy * 0.28f;
+        float handZ = m_playerZ + rz * 0.22f + fz * 0.28f;
+        if (m_firstPerson) {
+            float eyeX = 0.0f, eyeY = 0.0f, eyeZ = 0.0f, fwdX = 0.0f, fwdY = 0.0f, fwdZ = 0.0f, rightX = 0.0f, rightZ = 0.0f, fov = 0.0f;
+            viewPose(eyeX, eyeY, eyeZ, fwdX, fwdY, fwdZ, rightX, rightZ, fov);
+            const float side = 0.16f;
+            const float drop = -0.15f;
+            const float reach = 0.52f;
+            handX = eyeX + rightX * side + ux * drop + fwdX * reach;
+            handY = eyeY + uy * drop + fwdY * reach;
+            handZ = eyeZ + rightZ * side + uz * drop + fwdZ * reach;
+        } else {
+            PlayerPose pose{};
+            pose.x = m_playerX;
+            pose.y = m_playerY;
+            pose.z = m_playerZ;
+            pose.yaw = m_yaw;
+            pose.heightScale = playerHeight() / kPlayerHeight;
+            pose.walkPhase = m_walkPhase;
+            pose.moveBlend = m_moveBlend;
+            pose.crouching = m_crouching;
+            pose.grounded = m_grounded;
+            pose.team = m_team;
+            pose.animTime = m_animTime;
+            pose.shootBlend = m_shootAnim > 0.0f ? (m_shootAnim / 0.28f) : 0.0f;
+            float gripX = handX;
+            float gripY = handY;
+            float gripZ = handZ;
+            if (playerRightHand(pose, gripX, gripY, gripZ)) {
+                const WeaponMesh& held = m_weaponMesh[m_weaponIndex];
+                const float along = (held.maxZ - held.minZ) * 0.28f;
+                const float lift = 0.035f;
+                handX = gripX + fx * along + rx * 0.012f + ux * lift;
+                handY = gripY + fy * along + uy * lift;
+                handZ = gripZ + fz * along + rz * 0.012f + uz * lift;
+            }
+        }
+        const WeaponMesh& gun = m_weaponMesh[m_weaponIndex];
+        appendMesh(gun, handX, handY, handZ, rx, ry, rz, ux, uy, uz, fx, fy, fz, 1.0f);
+    }
+
+    if (!m_loadoutOpen) {
+        auto drawHeld = [&](const PlayerPose& pose, float yaw, float pitch) {
+            float gripX = pose.x;
+            float gripY = pose.y + 0.58f;
+            float gripZ = pose.z;
+            playerRightHand(pose, gripX, gripY, gripZ);
+            const float pSin = std::sin(pitch);
+            const float pCos = std::cos(pitch);
+            const float ySin = std::sin(yaw);
+            const float yCos = std::cos(yaw);
+            const float gfx = ySin * pCos;
+            const float gfy = pSin;
+            const float gfz = yCos * pCos;
+            const float grx = yCos;
+            const float grz = -ySin;
+            const float gux = gfy * grz - gfz * 0.0f;
+            const float guy = gfz * grx - gfx * grz;
+            const float guz = gfx * 0.0f - gfy * grx;
+            const WeaponMesh& held = m_weaponMesh[0];
+            const float along = (held.maxZ - held.minZ) * 0.28f;
+            appendMesh(held, gripX + gfx * along + grx * 0.012f + gux * 0.035f,
+                       gripY + gfy * along + guy * 0.035f,
+                       gripZ + gfz * along + grz * 0.012f + guz * 0.035f,
+                       grx, 0.0f, grz, gux, guy, guz, gfx, gfy, gfz, 1.0f);
+        };
+        for (int i = 0; i < kMaxRemotes; ++i) {
+            if (!m_remoteLive[i] || m_remoteHealth[i] <= 0.0f) {
+                continue;
+            }
+            PlayerPose pose{};
+            pose.x = m_remoteX[i];
+            pose.y = m_remoteY[i];
+            pose.z = m_remoteZ[i];
+            pose.yaw = m_remoteYaw[i];
+            pose.heightScale = 1.0f;
+            pose.grounded = true;
+            pose.team = m_remoteTeam[i] == kTeamRed ? kTeamRed : kTeamBlue;
+            pose.animTime = m_remoteAnimTime[i];
+            pose.moveBlend = m_remoteWalkLive[i] ? 1.0f : 0.0f;
+            pose.shootBlend = m_remoteShootAnim[i] > 0.0f ? (m_remoteShootAnim[i] / 0.28f) : 0.0f;
+            drawHeld(pose, m_remoteYaw[i], 0.0f);
+        }
+        for (int i = 0; i < kDummyMax; ++i) {
+            if (!m_dummyLive[i] || m_dummyHealth[i] <= 0.0f) {
+                continue;
+            }
+            PlayerPose pose{};
+            pose.x = m_dummyX[i];
+            pose.y = m_dummyY[i];
+            pose.z = m_dummyZ[i];
+            pose.yaw = m_dummyYaw[i];
+            pose.heightScale = 1.0f;
+            pose.grounded = true;
+            pose.team = m_dummyTeamOf[i] == kTeamRed ? kTeamRed : kTeamBlue;
+            pose.animTime = m_dummyAnimTime[i];
+            drawHeld(pose, m_dummyYaw[i], 0.0f);
+        }
+    }
+
+    m_weaponCount = count;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (count > 0 && SUCCEEDED(m_context->Map(m_weaponVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+        m_context->Unmap(m_weaponVB.Get(), 0);
+    }
+}
+
+void GameWindow::viewPose(float& eyeX, float& eyeY, float& eyeZ, float& fwdX, float& fwdY, float& fwdZ, float& rightX, float& rightZ, float& fov) const {
+    float pitch = m_pitch + m_recoilPitch;
+    if (pitch > 1.15f) {
+        pitch = 1.15f;
+    }
+    if (pitch < -0.85f) {
+        pitch = -0.85f;
+    }
+    const float yaw = m_yaw + m_recoilYaw;
+    const float pitchSin = std::sin(pitch);
+    const float pitchCos = std::cos(pitch);
+    const float yawSin = std::sin(yaw);
+    const float yawCos = std::cos(yaw);
     const float lookX = yawSin * pitchCos;
     const float lookY = pitchSin;
     const float lookZ = yawCos * pitchCos;
-    const float rightX = yawCos;
-    const float rightZ = -yawSin;
+    rightX = yawCos;
+    rightZ = -yawSin;
+    fov = kFovY;
+    if (m_aiming) {
+        fov = weaponDef(m_weaponIndex).sniper ? 0.28f : kFovY * 0.94f;
+    }
+    if (m_winTimer > 0.0f && m_screen == GameScreen::Playing) {
+        eyeX = 0.0f;
+        eyeY = 46.0f;
+        eyeZ = -18.0f;
+        fwdX = 0.0f;
+        fwdY = -0.92f;
+        fwdZ = 0.38f;
+        const float lookLen = std::sqrt(fwdX * fwdX + fwdY * fwdY + fwdZ * fwdZ);
+        fwdX /= lookLen;
+        fwdY /= lookLen;
+        fwdZ /= lookLen;
+        rightX = 1.0f;
+        rightZ = 0.0f;
+        fov = 1.05f;
+        return;
+    }
+    if (m_screen == GameScreen::Menu || (m_screen == GameScreen::Settings && !m_settingsFromPause)) {
+        const float orbit = m_menuTime * 0.08f;
+        eyeX = std::sin(orbit) * 26.0f;
+        eyeY = 11.5f;
+        eyeZ = std::cos(orbit) * 26.0f;
+        fwdX = -eyeX;
+        fwdY = 1.2f - eyeY;
+        fwdZ = -eyeZ;
+        const float lookLen = std::sqrt(fwdX * fwdX + fwdY * fwdY + fwdZ * fwdZ);
+        fwdX /= lookLen;
+        fwdY /= lookLen;
+        fwdZ /= lookLen;
+        rightX = fwdZ;
+        rightZ = -fwdX;
+        const float rightLen = std::sqrt(rightX * rightX + rightZ * rightZ);
+        if (rightLen > 0.001f) {
+            rightX /= rightLen;
+            rightZ /= rightLen;
+        }
+        fov = 1.05f;
+        return;
+    }
+    if (m_dead) {
+        const float back = 2.4f;
+        eyeX = m_playerX - yawSin * back;
+        eyeY = m_playerY + 1.35f;
+        eyeZ = m_playerZ - yawCos * back;
+        fwdX = yawSin;
+        fwdY = -0.28f;
+        fwdZ = yawCos;
+        const float lookLen = std::sqrt(fwdX * fwdX + fwdY * fwdY + fwdZ * fwdZ);
+        fwdX /= lookLen;
+        fwdY /= lookLen;
+        fwdZ /= lookLen;
+        return;
+    }
+    if (m_firstPerson) {
+        eyeX = m_playerX + lookX * 0.08f;
+        eyeY = m_playerY + playerHeight() * 0.92f;
+        eyeZ = m_playerZ + lookZ * 0.08f;
+        fwdX = lookX;
+        fwdY = lookY;
+        fwdZ = lookZ;
+        return;
+    }
     const float shoulderY = m_playerY + playerHeight() * 0.82f;
-    const float shoulderBack = m_aiming ? 1.15f : kShoulderBack;
-    const float shoulderRight = m_aiming ? 0.28f : kShoulderRight;
-    ox = m_playerX - lookX * shoulderBack + rightX * shoulderRight;
-    oy = shoulderY - lookY * shoulderBack + kShoulderLift;
-    oz = m_playerZ - lookZ * shoulderBack + rightZ * shoulderRight;
-    const TerrainSupport eyeGround = terrainSupport(ox, oz);
-    const float eyeFloor = eyeGround.hit ? eyeGround.height + 0.12f : 0.12f;
-    if (oy < eyeFloor) {
-        oy = eyeFloor;
+    const bool sniperAim = m_aiming && weaponDef(m_weaponIndex).sniper;
+    const float shoulderBack = sniperAim ? 1.15f : kShoulderBack;
+    const float shoulderRight = sniperAim ? 0.28f : kShoulderRight;
+    eyeX = m_playerX - lookX * shoulderBack + rightX * shoulderRight;
+    eyeY = shoulderY - lookY * shoulderBack + kShoulderLift;
+    eyeZ = m_playerZ - lookZ * shoulderBack + rightZ * shoulderRight;
+    float eyeFloor = 0.12f;
+    standAt(eyeX, eyeZ, eyeY, eyeFloor);
+    eyeFloor += 0.12f;
+    if (eyeY < eyeFloor) {
+        eyeY = eyeFloor;
     }
     const float tx = m_playerX + lookX * 4.0f;
     const float ty = shoulderY + lookY * 4.0f;
     const float tz = m_playerZ + lookZ * 4.0f;
-    dx = tx - ox;
-    dy = ty - oy;
-    dz = tz - oz;
-    const float length = std::sqrt(dx * dx + dy * dy + dz * dz);
+    fwdX = tx - eyeX;
+    fwdY = ty - eyeY;
+    fwdZ = tz - eyeZ;
+    const float length = std::sqrt(fwdX * fwdX + fwdY * fwdY + fwdZ * fwdZ);
     if (length > 0.001f) {
-        dx /= length;
-        dy /= length;
-        dz /= length;
+        fwdX /= length;
+        fwdY /= length;
+        fwdZ /= length;
     }
+}
+
+void GameWindow::aimRay(float& ox, float& oy, float& oz, float& dx, float& dy, float& dz) const {
+    float rightX = 0.0f;
+    float rightZ = 0.0f;
+    float fov = 0.0f;
+    viewPose(ox, oy, oz, dx, dy, dz, rightX, rightZ, fov);
 }
 
 void GameWindow::digShovel() {
@@ -1828,6 +3253,7 @@ void GameWindow::digShovel() {
     m_digTime = 9.0f;
     m_digPhase = 0.0f;
     playSoundFile(L"dirt_digging.mp3", L"dig", true, 0, hitX, hitY, hitZ, false);
+    sendWorldSound(6, hitX, hitY, hitZ);
 }
 
 void GameWindow::updateDig(float dt) {
@@ -1843,6 +3269,7 @@ void GameWindow::updateDig(float dt) {
         spawnDigDirt(m_digX, m_digY + 0.08f, m_digZ);
         sendWorldEvent(1, m_digX, m_digY, m_digZ);
         stopSound(L"dig");
+        sendWorldSound(7, m_digX, m_digY, m_digZ);
     }
 }
 
@@ -1853,22 +3280,719 @@ void GameWindow::hurtPlayer(float amount) {
     m_health -= amount;
     if (m_health <= 0.0f) {
         m_health = 0.0f;
-        playSoundFile(L"death_sound.mp3", L"death", false, 0, m_playerX, m_playerY, m_playerZ, true);
+        enterDeath();
+    }
+}
+
+void GameWindow::enterDeath() {
+    if (m_dead) {
+        return;
+    }
+    m_dead = true;
+    m_deathTime = 0.0f;
+    m_health = 0.0f;
+    ++m_deaths;
+    m_canRevive = m_deaths < 2 && !m_lastHitHead;
+    m_lastHitHead = false;
+    sendReviveState();
+    m_looking = false;
+    m_aiming = false;
+    m_useHeld = false;
+    playSoundFile(L"death_sound.mp3", L"death", false, 0, m_playerX, m_playerY, m_playerZ, true);
+    sendWorldSound(5, m_playerX, m_playerY, m_playerZ);
+    stopAutoFire();
+    if (m_walkingSound) {
+        stopSound(L"walk");
+        sendWorldSound(1, m_playerX, m_playerY, m_playerZ);
+        m_walkingSound = false;
+    }
+    setMouseLock(false);
+    syncMenuCursor();
+    m_spaceHeld = keyDown(VK_SPACE) != 0;
+}
+
+void GameWindow::updateDeath(float dt, bool focused) {
+    m_deathTime += dt;
+    const bool space = focused && keyDown(VK_SPACE);
+    if (space && !m_spaceHeld) {
+        respawnPlayer();
+        m_spaceHeld = space;
+        return;
+    }
+    m_spaceHeld = space;
+    if (m_autoRespawn && m_deathTime >= 3.0f && !m_canRevive) {
         respawnPlayer();
     }
 }
 
-void GameWindow::respawnPlayer() {
-    m_playerX = 0.0f;
-    m_playerZ = 14.0f;
-    float spawnHeight = 0.0f;
-    m_playerY = groundAt(m_playerX, m_playerZ, spawnHeight) ? spawnHeight : 0.0f;
+void GameWindow::clickDeathScreen(int x, int y) {
+    const float width = static_cast<float>(m_clientW);
+    const float height = static_cast<float>(m_clientH);
+    const float boxX = width * 0.5f - 118.0f;
+    const float boxY = height * 0.5f + 58.0f;
+    if (static_cast<float>(x) >= boxX && static_cast<float>(x) <= boxX + 236.0f &&
+        static_cast<float>(y) >= boxY && static_cast<float>(y) <= boxY + 28.0f) {
+        m_autoRespawn = !m_autoRespawn;
+    }
+}
+
+bool GameWindow::playerWithin(float range) const {
+    const float rangeSq = range * range;
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        if (!m_remoteLive[i] || m_remoteHealth[i] <= 0.0f) {
+            continue;
+        }
+        const float dx = m_remoteX[i] - m_playerX;
+        const float dy = m_remoteY[i] - m_playerY;
+        const float dz = m_remoteZ[i] - m_playerZ;
+        if (dx * dx + dy * dy + dz * dz <= rangeSq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void GameWindow::tryUnstuck() {
+    if (playerWithin(20.0f)) {
+        m_unstuckWarn = 4.0f;
+        respawnPlayer();
+        return;
+    }
+    if (m_stillTime < 5.0f) {
+        return;
+    }
+    const float yawSin = std::sin(m_yaw);
+    const float yawCos = std::cos(m_yaw);
+    const float dirs[8][2] = {
+        {yawSin, yawCos},
+        {yawCos, -yawSin},
+        {-yawSin, -yawCos},
+        {-yawCos, yawSin},
+        {0.7071f, 0.7071f},
+        {0.7071f, -0.7071f},
+        {-0.7071f, 0.7071f},
+        {-0.7071f, -0.7071f},
+    };
+    m_playerY += 2.0f;
+    m_grounded = false;
     m_velY = 0.0f;
+    m_falling = false;
+    for (int i = 0; i < 8; ++i) {
+        const float nextX = m_playerX + dirs[i][0] * 2.0f;
+        const float nextZ = m_playerZ + dirs[i][1] * 2.0f;
+        if (!moveBlocked(nextX, nextZ)) {
+            m_playerX = nextX;
+            m_playerZ = nextZ;
+            break;
+        }
+    }
+    m_stillTime = 0.0f;
+    m_stillX = m_playerX;
+    m_stillY = m_playerY;
+    m_stillZ = m_playerZ;
+}
+
+void GameWindow::respawnPlayer() {
+    const bool wasDead = m_dead;
+    placeAtTeamSpawn();
     m_health = 100.0f;
+    m_dead = false;
+    m_canRevive = false;
+    m_lastHitHead = false;
+    m_deathTime = 0.0f;
+    sendReviveState();
+    m_spaceHeld = true;
+    m_stillTime = 0.0f;
+    m_stillX = m_playerX;
+    m_stillY = m_playerY;
+    m_stillZ = m_playerZ;
     m_legSlow = 0.0f;
     m_falling = false;
     m_digTime = 0.0f;
+    if (wasDead) {
+        m_streakKills = 0;
+        m_mortarReady = false;
+        m_gasReady = false;
+        m_fireReady = false;
+        m_mortarAiming = false;
+        m_gasAiming = false;
+        m_fireAiming = false;
+    }
+    refillExpendables();
+    refillMagazines();
+    m_reloadLeft = 0.0f;
+    stopSound(L"reload");
     stopSound(L"dig");
+    stopAutoFire();
+    if (wasDead && m_hwnd && GetForegroundWindow() == m_hwnd) {
+        setMouseLock(true);
+        syncMenuCursor();
+    }
+}
+
+bool GameWindow::remoteIsTeammate(int remote) const {
+    return remote >= 0 && remote < kMaxRemotes && m_remoteTeam[remote] >= 0 && m_remoteTeam[remote] == m_team;
+}
+
+bool GameWindow::idIsTeammate(int id) const {
+    if (id == m_playerId) {
+        return false;
+    }
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        if (m_remoteLive[i] && m_remoteId[i] == id) {
+            return remoteIsTeammate(i);
+        }
+    }
+    return false;
+}
+
+int GameWindow::teamCount(int team) const {
+    int count = m_team == team ? 1 : 0;
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        if (m_remoteLive[i] && m_remoteTeam[i] == team) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+int GameWindow::chooseTeam() const {
+    const int blue = teamCount(kTeamBlue);
+    const int red = teamCount(kTeamRed);
+    if (blue >= kTeamMax && red >= kTeamMax) {
+        return -1;
+    }
+    if (blue >= kTeamMax) {
+        return kTeamRed;
+    }
+    if (red >= kTeamMax) {
+        return kTeamBlue;
+    }
+    return blue <= red ? kTeamBlue : kTeamRed;
+}
+
+void GameWindow::sendScores() {
+    char line[64];
+    sprintf_s(line, "S %d %d\n", m_blueScore, m_redScore);
+    sendNetLine(line);
+}
+
+void GameWindow::sendTeamState() {
+    char line[64];
+    sprintf_s(line, "T %d %d\n", m_playerId, m_team);
+    sendNetLine(line);
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        if (!m_remoteLive[i] || m_remoteTeam[i] < 0) {
+            continue;
+        }
+        sprintf_s(line, "T %d %d\n", m_remoteId[i], m_remoteTeam[i]);
+        sendNetLine(line);
+    }
+    sprintf_s(line, "M %u\n", m_worldSeed);
+    sendNetLine(line);
+    sprintf_s(line, "R %d\n", m_weather);
+    sendNetLine(line);
+    sendScores();
+}
+
+void GameWindow::beginRound(unsigned seed) {
+    m_worldSeed = seed == 0 ? 1u : seed;
+    m_blueScore = 0;
+    m_redScore = 0;
+    m_matchLeft = kMatchSeconds;
+    m_deaths = 0;
+    m_canRevive = false;
+    m_lastHitHead = false;
+    m_winTeam = -1;
+    m_winTimer = 0.0f;
+    m_roundLocked = false;
+    m_killNoticeTime = 0.0f;
+    m_reviveTime = 0.0f;
+    m_reviveRemote = -1;
+    m_reviveDummy = -1;
+    startCountdown();
+    terrainSetSeed(m_worldSeed);
+    uploadTerrain();
+    if (m_hosting || m_sockets[0] == INVALID_SOCKET) {
+        rollWeather();
+    } else {
+        applyWeather(m_weather);
+    }
+    uploadScenery();
+    m_blocks.clear();
+    m_scorchCount = 0;
+    m_streakKills = 0;
+    m_mortarReady = false;
+    m_mortarAiming = false;
+    m_mortarInbound = false;
+    m_mortarFromLocal = false;
+    m_mortarWait = 0.0f;
+    m_mortarDropped = 0;
+    m_jetLive = false;
+    m_jetTime = 0.0f;
+    stopSound(L"jet");
+    m_gasReady = false;
+    m_gasAiming = false;
+    m_gasInbound = false;
+    m_gasFromLocal = false;
+    m_gasWait = 0.0f;
+    m_gasShellLive = false;
+    m_gasJetLive = false;
+    m_gasJetTime = 0.0f;
+    m_gasHurtTime = 0.0f;
+    m_canCount = 0;
+    stopSound(L"gasjet");
+    for (int i = 0; i < kGasCanMax; ++i) {
+        m_canLive[i] = false;
+    }
+    for (int i = 0; i < kGasCloudMax; ++i) {
+        m_cloudLive[i] = false;
+    }
+    for (int i = 0; i < kDummyMax; ++i) {
+        m_dummyLive[i] = false;
+        m_dummyHealth[i] = 0.0f;
+        m_dummyGasTime[i] = 0.0f;
+        m_dummyFireTime[i] = 0.0f;
+        m_dummyDeathTime[i] = 0.0f;
+        m_dummyRevivable[i] = false;
+    }
+    m_fireReady = false;
+    m_fireAiming = false;
+    m_fireInbound = false;
+    m_fireFromLocal = false;
+    m_fireWait = 0.0f;
+    m_fireShellLive = false;
+    m_fireJetLive = false;
+    m_fireJetTime = 0.0f;
+    m_fireHurtTime = 0.0f;
+    stopSound(L"firejet");
+    for (int i = 0; i < kFireZoneMax; ++i) {
+        m_fireLive[i] = false;
+    }
+    m_quietTime = 0.0f;
+    if (m_birdsLive) {
+        stopSound(L"birds");
+        m_birdsLive = false;
+        m_birdsGain = 0.0f;
+    }
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        wchar_t alias[16] = {};
+        swprintf_s(alias, L"rwalk%d", i);
+        stopSound(alias);
+        swprintf_s(alias, L"rdig%d", i);
+        stopSound(alias);
+        m_remoteWalkLive[i] = false;
+        m_remoteDigLive[i] = false;
+    }
+    m_unstuckWarn = 0.0f;
+    m_stillTime = 0.0f;
+    m_feedCount = 0;
+    for (int i = 0; i < 6; ++i) {
+        m_feedLife[i] = 0.0f;
+    }
+    for (int i = 0; i < 6; ++i) {
+        m_mortarShotLive[i] = false;
+        m_mortarShellLive[i] = false;
+    }
+    for (int i = 0; i < 12; ++i) {
+        m_shotLive[i] = false;
+    }
+    for (int i = 0; i < 8; ++i) {
+        m_nadeLive[i] = false;
+    }
+    respawnPlayer();
+    if (m_hosting) {
+        char line[64];
+        sprintf_s(line, "M %u\n", m_worldSeed);
+        sendNetLine(line);
+        sprintf_s(line, "R %d\n", m_weather);
+        sendNetLine(line);
+        sendScores();
+    }
+}
+
+void GameWindow::rollWeather() {
+    unsigned roll = 0;
+    rand_s(&roll);
+    const unsigned pick = roll % 100u;
+    int weather = kWeatherClear;
+    if (pick >= 85u) {
+        weather = kWeatherRain;
+    } else if (pick >= 70u) {
+        weather = kWeatherFog;
+    }
+    applyWeather(weather);
+}
+
+void GameWindow::applyWeather(int weather) {
+    if (weather < kWeatherClear || weather > kWeatherRain) {
+        weather = kWeatherClear;
+    }
+    const bool changed = m_weather != weather;
+    m_weather = weather;
+    if (changed) {
+        scenerySetWeather(m_weather);
+        uploadScenery();
+        stopSound(L"rain");
+        stopSound(L"crow");
+        if (m_weather == kWeatherRain) {
+            playSoundFile(L"dragon-studio-relaxing-rain-444802.mp3", L"rain", true, 0, m_playerX, m_playerY, m_playerZ, true, 0.07f);
+            for (int i = 0; i < kRainCount; ++i) {
+                m_rainX[i] = m_playerX + (static_cast<float>((i * 37) % 100) / 100.0f - 0.5f) * 28.0f;
+                m_rainY[i] = m_playerY + 2.0f + static_cast<float>((i * 17) % 80) / 10.0f;
+                m_rainZ[i] = m_playerZ + (static_cast<float>((i * 53) % 100) / 100.0f - 0.5f) * 28.0f;
+            }
+        }
+        unsigned wait = 0;
+        rand_s(&wait);
+        m_crowWait = 60.0f + static_cast<float>(wait % 21u);
+    }
+    if (m_hosting) {
+        char line[32];
+        sprintf_s(line, "R %d\n", m_weather);
+        sendNetLine(line);
+    }
+}
+
+void GameWindow::updateWeather(float dt) {
+    if (m_weather == kWeatherRain) {
+        setSoundVolume(L"rain", 0, m_playerX, m_playerY, m_playerZ, true, 0.07f);
+        for (int i = 0; i < kRainCount; ++i) {
+            m_rainY[i] -= dt * (9.5f + static_cast<float>(i % 5));
+            const float dx = m_rainX[i] - m_playerX;
+            const float dz = m_rainZ[i] - m_playerZ;
+            if (m_rainY[i] < m_playerY - 1.0f || dx * dx + dz * dz > 196.0f) {
+                m_rainX[i] = m_playerX + (static_cast<float>((i * 37 + static_cast<int>(m_matchLeft * 10.0f)) % 100) / 100.0f - 0.5f) * 28.0f;
+                m_rainY[i] = m_playerY + 8.0f + static_cast<float>(i % 7);
+                m_rainZ[i] = m_playerZ + (static_cast<float>((i * 53 + static_cast<int>(m_matchLeft * 7.0f)) % 100) / 100.0f - 0.5f) * 28.0f;
+            }
+        }
+    }
+    if (m_weather == kWeatherFog && m_screen == GameScreen::Playing) {
+        m_crowWait -= dt;
+        if (m_crowWait <= 0.0f) {
+            playSoundFile(L"u_a4gfvwagf1-crow-sound-effect-hd-336784.mp3", L"crow", false, 0, m_playerX, m_playerY, m_playerZ, true, 0.10f);
+            unsigned wait = 0;
+            rand_s(&wait);
+            m_crowWait = 60.0f + static_cast<float>(wait % 21u);
+        }
+    }
+}
+
+void GameWindow::writeRain() {
+    m_rainCount = 0;
+    if (m_weather != kWeatherRain || !m_rainVB) {
+        return;
+    }
+    Vertex drops[kRainCount * 6];
+    unsigned count = 0;
+    for (int i = 0; i < kRainCount; ++i) {
+        const float x = m_rainX[i];
+        const float y = m_rainY[i];
+        const float z = m_rainZ[i];
+        const float w = 0.012f;
+        drops[count++] = {x - w, y, z, 0.62f, 0.66f, 0.72f};
+        drops[count++] = {x + w, y, z, 0.62f, 0.66f, 0.72f};
+        drops[count++] = {x, y - 0.16f, z + w, 0.50f, 0.54f, 0.60f};
+        drops[count++] = {x, y, z - w, 0.62f, 0.66f, 0.72f};
+        drops[count++] = {x, y, z + w, 0.62f, 0.66f, 0.72f};
+        drops[count++] = {x + w, y - 0.16f, z, 0.50f, 0.54f, 0.60f};
+    }
+    m_rainCount = count;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(m_context->Map(m_rainVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, drops, sizeof(Vertex) * count);
+        m_context->Unmap(m_rainVB.Get(), 0);
+    }
+}
+
+void GameWindow::finishMatch() {
+    if (m_roundLocked) {
+        return;
+    }
+    if (m_blueScore > m_redScore) {
+        m_winTeam = kTeamBlue;
+    } else if (m_redScore > m_blueScore) {
+        m_winTeam = kTeamRed;
+    } else {
+        m_winTeam = -2;
+    }
+    m_winTimer = kWinScreenSeconds;
+    m_roundLocked = true;
+    m_matchLeft = 0.0f;
+    m_countdown = 0.0f;
+    m_goTime = 0.0f;
+    m_reviveTime = 0.0f;
+    if (m_hosting) {
+        char line[32];
+        sprintf_s(line, "W %d\n", m_winTeam);
+        sendNetLine(line);
+        sendScores();
+    }
+}
+
+void GameWindow::sendReviveState() {
+    char line[48];
+    sprintf_s(line, "V %d %d\n", m_playerId, m_canRevive ? 1 : 0);
+    sendNetLine(line);
+}
+
+void GameWindow::reviveLocal() {
+    if (!m_dead || !m_canRevive) {
+        return;
+    }
+    m_dead = false;
+    m_canRevive = false;
+    m_health = 50.0f;
+    m_deathTime = 0.0f;
+    m_legSlow = 0.0f;
+    sendReviveState();
+    if (m_hwnd && GetForegroundWindow() == m_hwnd) {
+        setMouseLock(true);
+        syncMenuCursor();
+    }
+}
+
+void GameWindow::tryRevive() {
+    updateRevive(0.0f, true);
+}
+
+void GameWindow::updateRevive(float dt, bool holding) {
+    const float rangeSq = 100.0f;
+    int bestRemote = -1;
+    int bestDummy = -1;
+    float bestDist = rangeSq;
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        if (!m_remoteLive[i] || m_remoteHealth[i] > 0.0f || !m_remoteRevivable[i] || !remoteIsTeammate(i)) {
+            continue;
+        }
+        const float dx = m_remoteX[i] - m_playerX;
+        const float dy = m_remoteY[i] - m_playerY;
+        const float dz = m_remoteZ[i] - m_playerZ;
+        const float dist = dx * dx + dy * dy + dz * dz;
+        if (dist <= bestDist) {
+            bestDist = dist;
+            bestRemote = i;
+            bestDummy = -1;
+        }
+    }
+    for (int i = 0; i < kDummyMax; ++i) {
+        if (!m_dummyLive[i] || m_dummyHealth[i] > 0.0f || !m_dummyRevivable[i] || !dummyIsTeammate(i)) {
+            continue;
+        }
+        const float dx = m_dummyX[i] - m_playerX;
+        const float dy = m_dummyY[i] - m_playerY;
+        const float dz = m_dummyZ[i] - m_playerZ;
+        const float dist = dx * dx + dy * dy + dz * dz;
+        if (dist <= bestDist) {
+            bestDist = dist;
+            bestDummy = i;
+            bestRemote = -1;
+        }
+    }
+    if (!holding || (bestRemote < 0 && bestDummy < 0)) {
+        m_reviveTime = 0.0f;
+        m_reviveRemote = -1;
+        m_reviveDummy = -1;
+        return;
+    }
+    if (bestRemote != m_reviveRemote || bestDummy != m_reviveDummy) {
+        m_reviveTime = 0.0f;
+        m_reviveRemote = bestRemote;
+        m_reviveDummy = bestDummy;
+    }
+    m_reviveTime += dt;
+    if (m_reviveTime >= kReviveSeconds) {
+        finishRevive();
+    }
+}
+
+void GameWindow::finishRevive() {
+    if (m_reviveDummy >= 0 && m_reviveDummy < kDummyMax && m_dummyLive[m_reviveDummy] && m_dummyRevivable[m_reviveDummy]) {
+        m_dummyHealth[m_reviveDummy] = 50.0f;
+        m_dummyRevivable[m_reviveDummy] = false;
+        m_dummyDeathTime[m_reviveDummy] = 0.0f;
+    } else if (m_reviveRemote >= 0 && m_reviveRemote < kMaxRemotes && m_remoteLive[m_reviveRemote] && m_remoteRevivable[m_reviveRemote]) {
+        char line[48];
+        sprintf_s(line, "Z %d %d\n", m_playerId, m_remoteId[m_reviveRemote]);
+        sendNetLine(line);
+        m_remoteHealth[m_reviveRemote] = 50.0f;
+        m_remoteRevivable[m_reviveRemote] = false;
+    }
+    m_reviveTime = 0.0f;
+    m_reviveRemote = -1;
+    m_reviveDummy = -1;
+}
+
+bool GameWindow::matchFrozen() const {
+    return m_roundLocked || m_countdown > 0.0f;
+}
+
+void GameWindow::startCountdown() {
+    m_countdown = kCountdownSeconds;
+    m_goTime = 0.0f;
+    if (m_hosting) {
+        char line[32];
+        sprintf_s(line, "C %.2f\n", m_countdown);
+        sendNetLine(line);
+    }
+}
+
+void GameWindow::restartMatch() {
+    unsigned seed = 1;
+    rand_s(&seed);
+    m_winTimer = 0.0f;
+    m_roundLocked = false;
+    beginRound(seed);
+}
+
+const char* killWeaponName(int weapon) {
+    if (weapon >= 0 && weapon < kWeaponCount) {
+        return weaponDef(weapon).name;
+    }
+    if (weapon == 16) {
+        return "MORTAR";
+    }
+    if (weapon == 17) {
+        return "GAS";
+    }
+    if (weapon == 18) {
+        return "FIREBOMB";
+    }
+    if (weapon == 15) {
+        return "GRENADE";
+    }
+    return "GUN";
+}
+
+const char* GameWindow::nameForId(int id) const {
+    if (id == m_playerId && m_playerName[0] != '\0') {
+        return m_playerName;
+    }
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        if (m_remoteId[i] == id && m_remoteName[i][0] != '\0') {
+            return m_remoteName[i];
+        }
+    }
+    if (id >= kDummyIdBase && id < kDummyIdBase + kDummyMax) {
+        return "DUMMY";
+    }
+    return "PLAYER";
+}
+
+int GameWindow::teamForId(int id) const {
+    if (id == m_playerId) {
+        return m_team;
+    }
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        if (m_remoteLive[i] && m_remoteId[i] == id) {
+            return m_remoteTeam[i];
+        }
+    }
+    if (id >= kDummyIdBase && id < kDummyIdBase + kDummyMax) {
+        return m_dummyTeamOf[id - kDummyIdBase];
+    }
+    return kTeamBlue;
+}
+
+void GameWindow::pushKillFeed(int killerId, int victimId, int weapon) {
+    if (m_feedCount >= 6) {
+        for (int i = 1; i < 6; ++i) {
+            m_feedKiller[i - 1] = m_feedKiller[i];
+            m_feedVictim[i - 1] = m_feedVictim[i];
+            m_feedWeapon[i - 1] = m_feedWeapon[i];
+            m_feedLife[i - 1] = m_feedLife[i];
+        }
+        m_feedCount = 5;
+    }
+    m_feedKiller[m_feedCount] = killerId;
+    m_feedVictim[m_feedCount] = victimId;
+    m_feedWeapon[m_feedCount] = weapon;
+    m_feedLife[m_feedCount] = 7.0f;
+    ++m_feedCount;
+}
+
+void GameWindow::noteKill(int victimId, int weapon) {
+    pushKillFeed(m_playerId, victimId, weapon);
+    const bool dummyTeam = victimId >= kDummyIdBase && victimId < kDummyIdBase + kDummyMax && dummyIsTeammate(victimId - kDummyIdBase);
+    if (!idIsTeammate(victimId) && !dummyTeam) {
+        strncpy_s(m_killNotice, nameForId(victimId), _TRUNCATE);
+        m_killNoticeTime = 3.0f;
+    }
+    char line[64];
+    sprintf_s(line, "Q %d %d %d\n", m_playerId, victimId, weapon);
+    sendNetLine(line);
+}
+
+void GameWindow::updateKillFeed(float dt) {
+    int write = 0;
+    for (int i = 0; i < m_feedCount; ++i) {
+        m_feedLife[i] -= dt;
+        if (m_feedLife[i] <= 0.0f) {
+            continue;
+        }
+        m_feedKiller[write] = m_feedKiller[i];
+        m_feedVictim[write] = m_feedVictim[i];
+        m_feedWeapon[write] = m_feedWeapon[i];
+        m_feedLife[write] = m_feedLife[i];
+        ++write;
+    }
+    m_feedCount = write;
+    if (m_killNoticeTime > 0.0f) {
+        m_killNoticeTime -= dt;
+        if (m_killNoticeTime < 0.0f) {
+            m_killNoticeTime = 0.0f;
+        }
+    }
+}
+
+void GameWindow::awardTeamKill() {
+    if (m_roundLocked) {
+        return;
+    }
+    if (!m_hosting) {
+        bool connected = false;
+        for (int i = 0; i < kMaxPeers; ++i) {
+            if (m_sockets[i] != INVALID_SOCKET) {
+                connected = true;
+                break;
+            }
+        }
+        if (connected) {
+            char line[48];
+            sprintf_s(line, "K %d\n", m_playerId);
+            sendNetLine(line);
+            return;
+        }
+    }
+    if (m_team == kTeamRed) {
+        m_redScore += kKillPoints;
+    } else {
+        m_blueScore += kKillPoints;
+    }
+    sendScores();
+}
+
+void GameWindow::refillExpendables() {
+    for (int i = 0; i < 6; ++i) {
+        if (m_hotbarId[i] == 2) {
+            m_hotbarCount[i] = 3;
+        } else if (m_hotbarId[i] == 5) {
+            m_hotbarCount[i] = 4;
+        }
+    }
+    refillMagazines();
+}
+
+void GameWindow::useBandage() {
+    if (m_hotbarCount[m_hotbar] <= 0 || m_health >= 100.0f || m_health <= 0.0f) {
+        return;
+    }
+    m_health += 15.0f;
+    if (m_health > 100.0f) {
+        m_health = 100.0f;
+    }
+    --m_hotbarCount[m_hotbar];
 }
 
 void GameWindow::throwGrenade() {
@@ -1887,10 +4011,14 @@ void GameWindow::throwGrenade() {
         return;
     }
 
-    const float pitchSin = std::sin(m_pitch);
-    const float pitchCos = std::cos(m_pitch);
-    const float yawSin = std::sin(m_yaw);
-    const float yawCos = std::cos(m_yaw);
+    float nadePitch = m_pitch + m_recoilPitch;
+    if (nadePitch > 1.15f) {
+        nadePitch = 1.15f;
+    }
+    const float pitchSin = std::sin(nadePitch);
+    const float pitchCos = std::cos(nadePitch);
+    const float yawSin = std::sin(m_yaw + m_recoilYaw);
+    const float yawCos = std::cos(m_yaw + m_recoilYaw);
     m_nadeLive[slot] = true;
     m_nadeX[slot] = m_playerX + yawSin * 0.6f;
     m_nadeY[slot] = m_playerY + playerHeight() * 0.7f;
@@ -1910,17 +4038,57 @@ void GameWindow::updateGrenades(float dt) {
             continue;
         }
         m_nadeVY[i] -= kGravity * dt;
+        const float prevX = m_nadeX[i];
+        const float prevY = m_nadeY[i];
+        const float prevZ = m_nadeZ[i];
         m_nadeX[i] += m_nadeVX[i] * dt;
         m_nadeY[i] += m_nadeVY[i] * dt;
         m_nadeZ[i] += m_nadeVZ[i] * dt;
+        const float nadeRadius = 0.11f;
+        const bool hitNow = sceneryBlocksShot(m_nadeX[i], m_nadeY[i], m_nadeZ[i]) ||
+                            sceneryBlocksShot(m_nadeX[i] + nadeRadius, m_nadeY[i], m_nadeZ[i]) ||
+                            sceneryBlocksShot(m_nadeX[i] - nadeRadius, m_nadeY[i], m_nadeZ[i]) ||
+                            sceneryBlocksShot(m_nadeX[i], m_nadeY[i], m_nadeZ[i] + nadeRadius) ||
+                            sceneryBlocksShot(m_nadeX[i], m_nadeY[i], m_nadeZ[i] - nadeRadius) ||
+                            sceneryBlocksShot(m_nadeX[i], m_nadeY[i] + nadeRadius, m_nadeZ[i]);
+        if (hitNow) {
+            const bool hitVertical = sceneryBlocksShot(m_nadeX[i], prevY, m_nadeZ[i]) ||
+                                     sceneryBlocksShot(m_nadeX[i], prevY + nadeRadius, m_nadeZ[i]);
+            const bool hitX = sceneryBlocksShot(prevX, m_nadeY[i], m_nadeZ[i]) ||
+                              sceneryBlocksShot(prevX + nadeRadius, m_nadeY[i], m_nadeZ[i]) ||
+                              sceneryBlocksShot(prevX - nadeRadius, m_nadeY[i], m_nadeZ[i]);
+            const bool hitZ = sceneryBlocksShot(m_nadeX[i], m_nadeY[i], prevZ) ||
+                              sceneryBlocksShot(m_nadeX[i], m_nadeY[i], prevZ + nadeRadius) ||
+                              sceneryBlocksShot(m_nadeX[i], m_nadeY[i], prevZ - nadeRadius);
+            if (hitVertical) {
+                m_nadeY[i] = prevY;
+                m_nadeVY[i] = -m_nadeVY[i] * 0.32f;
+            }
+            if (hitX) {
+                m_nadeX[i] = prevX;
+                m_nadeVX[i] = -m_nadeVX[i] * 0.40f;
+            }
+            if (hitZ) {
+                m_nadeZ[i] = prevZ;
+                m_nadeVZ[i] = -m_nadeVZ[i] * 0.40f;
+            }
+            if (sceneryBlocksShot(m_nadeX[i], m_nadeY[i], m_nadeZ[i])) {
+                m_nadeX[i] = prevX;
+                m_nadeY[i] = prevY;
+                m_nadeZ[i] = prevZ;
+                m_nadeVX[i] *= -0.40f;
+                m_nadeVY[i] *= -0.32f;
+                m_nadeVZ[i] *= -0.40f;
+            }
+        }
         m_nadeFuse[i] -= dt;
         if (m_nadeFuse[i] < 4.85f) {
             m_nadeArmed[i] = true;
         }
 
         float groundHeight = 0.0f;
-        const bool groundHit = groundAt(m_nadeX[i], m_nadeZ[i], groundHeight);
-        const bool nearGround = groundHit && m_nadeY[i] <= groundHeight + 0.16f && m_nadeY[i] >= groundHeight - 0.05f;
+        const bool groundHit = standAt(m_nadeX[i], m_nadeZ[i], m_nadeY[i] + 0.4f, groundHeight);
+        const bool nearGround = groundHit && m_nadeY[i] <= groundHeight + 0.20f;
         if (m_nadeArmed[i] && nearGround) {
             m_nadeY[i] = groundHeight + 0.12f;
             if (m_nadeVY[i] < -1.2f) {
@@ -1929,10 +4097,10 @@ void GameWindow::updateGrenades(float dt) {
                 m_nadeVY[i] = 0.0f;
             }
             float leftH = 0.0f, rightH = 0.0f, backH = 0.0f, frontH = 0.0f;
-            const bool leftHit = groundAt(m_nadeX[i] - 0.18f, m_nadeZ[i], leftH);
-            const bool rightHit = groundAt(m_nadeX[i] + 0.18f, m_nadeZ[i], rightH);
-            const bool backHit = groundAt(m_nadeX[i], m_nadeZ[i] - 0.18f, backH);
-            const bool frontHit = groundAt(m_nadeX[i], m_nadeZ[i] + 0.18f, frontH);
+            const bool leftHit = standAt(m_nadeX[i] - 0.18f, m_nadeZ[i], m_nadeY[i] + 0.4f, leftH);
+            const bool rightHit = standAt(m_nadeX[i] + 0.18f, m_nadeZ[i], m_nadeY[i] + 0.4f, rightH);
+            const bool backHit = standAt(m_nadeX[i], m_nadeZ[i] - 0.18f, m_nadeY[i] + 0.4f, backH);
+            const bool frontHit = standAt(m_nadeX[i], m_nadeZ[i] + 0.18f, m_nadeY[i] + 0.4f, frontH);
             if (leftHit && rightHit) {
                 m_nadeVX[i] += (leftH - rightH) * 8.0f * dt;
             }
@@ -1943,6 +4111,7 @@ void GameWindow::updateGrenades(float dt) {
             m_nadeVZ[i] *= 0.985f;
             if (!m_nadeLanded[i]) {
                 playSoundFile(L"grenade landing.mp3", L"land", false, 0, m_nadeX[i], m_nadeY[i], m_nadeZ[i], true);
+                sendWorldSound(4, m_nadeX[i], m_nadeY[i], m_nadeZ[i]);
                 m_nadeLanded[i] = true;
             }
         }
@@ -1958,8 +4127,21 @@ void GameWindow::updateGrenades(float dt) {
             if (blastDist < 4.0f) {
                 hurtPlayer(55.0f * (1.0f - blastDist / 4.0f));
             }
+            for (int dummy = 0; dummy < kDummyMax; ++dummy) {
+                if (!m_dummyLive[dummy] || m_dummyHealth[dummy] <= 0.0f) {
+                    continue;
+                }
+                const float dx = m_dummyX[dummy] - m_nadeX[i];
+                const float dy = (m_dummyY[dummy] + 0.5f) - blastY;
+                const float dz = m_dummyZ[dummy] - m_nadeZ[i];
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist < 4.0f) {
+                    hurtDummy(dummy, 55.0f * (1.0f - dist / 4.0f), 15);
+                }
+            }
             spawnBlast(m_nadeX[i], blastY + 0.2f, m_nadeZ[i]);
             playSoundFile(L"granade_entity_explosion.mp3", L"boom", false, 0, m_nadeX[i], m_nadeY[i], m_nadeZ[i], true);
+            sendWorldSound(3, m_nadeX[i], blastY, m_nadeZ[i]);
             m_nadeLive[i] = false;
         }
     }
@@ -2088,6 +4270,20 @@ void GameWindow::updateShots(float dt) {
     if (m_bolt > 0.0f) {
         m_bolt -= dt;
     }
+    updateReload(dt);
+    for (int i = 0; i < 8; ++i) {
+        if (!m_remoteAutoLive[i]) {
+            continue;
+        }
+        m_remoteAutoTime[i] -= dt;
+        if (m_remoteAutoTime[i] <= 0.0f || !m_remoteLive[i]) {
+            wchar_t alias[16] = {};
+            swprintf_s(alias, L"rauto%d", i);
+            stopSound(alias);
+            m_remoteAutoLive[i] = false;
+            m_remoteAutoTime[i] = 0.0f;
+        }
+    }
     for (int i = 0; i < 12; ++i) {
         if (!m_shotLive[i]) {
             continue;
@@ -2109,10 +4305,13 @@ void GameWindow::updateShots(float dt) {
                 break;
             }
         }
+        if (!hitBlock && sceneryBlocksShot(m_shotX[i], m_shotY[i], m_shotZ[i])) {
+            hitBlock = true;
+        }
         bool hitPlayer = false;
         if (m_shotOwner[i] == m_playerId) {
-            for (int remote = 0; remote < 8; ++remote) {
-                if (!m_remoteLive[remote] || m_remoteId[remote] == m_playerId || m_remoteHealth[remote] <= 0.0f) {
+            for (int remote = 0; remote < kMaxRemotes; ++remote) {
+                if (!m_remoteLive[remote] || m_remoteId[remote] == m_playerId || m_remoteHealth[remote] <= 0.0f || remoteIsTeammate(remote)) {
                     continue;
                 }
                 int part = 0;
@@ -2120,17 +4319,25 @@ void GameWindow::updateShots(float dt) {
                 float hitY = m_shotY[i];
                 float hitZ = m_shotZ[i];
                 if (segmentHitsPlayer(oldX, oldY, oldZ, m_shotX[i], m_shotY[i], m_shotZ[i], m_remoteX[remote], m_remoteY[remote], m_remoteZ[remote], m_remoteYaw[remote], 1.0f, part, hitX, hitY, hitZ)) {
-                    const float damage = part == 1 ? 80.0f : 28.0f;
-                    sendDamage(m_remoteId[remote], damage, part, hitX, hitY, hitZ);
-                    m_remoteHealth[remote] -= damage;
-                    if (m_remoteHealth[remote] < 0.0f) {
-                        m_remoteHealth[remote] = 0.0f;
-                    }
-                    spawnBlood(hitX, hitY, hitZ);
-                    playSoundFile(L"minecraft_hit_soundmp3converter_WmKv8sp.mp3", L"hit", false, 1, m_playerX, m_playerY, m_playerZ, true);
-                    m_hitMarker = 0.18f;
+                    applyShotHit(remote, part, hitX, hitY, hitZ, false);
                     hitPlayer = true;
                     break;
+                }
+            }
+            if (!hitPlayer) {
+                for (int dummy = 0; dummy < kDummyMax; ++dummy) {
+                    if (!m_dummyLive[dummy] || m_dummyHealth[dummy] <= 0.0f || dummyIsTeammate(dummy)) {
+                        continue;
+                    }
+                    int part = 0;
+                    float hitX = m_shotX[i];
+                    float hitY = m_shotY[i];
+                    float hitZ = m_shotZ[i];
+                    if (segmentHitsPlayer(oldX, oldY, oldZ, m_shotX[i], m_shotY[i], m_shotZ[i], m_dummyX[dummy], m_dummyY[dummy], m_dummyZ[dummy], m_dummyYaw[dummy], 1.0f, part, hitX, hitY, hitZ)) {
+                        applyDummyHit(dummy, part, hitX, hitY, hitZ, false);
+                        hitPlayer = true;
+                        break;
+                    }
                 }
             }
         }
@@ -2180,15 +4387,6 @@ void GameWindow::writeGrenades() {
     if (m_hotbarId[m_hotbar] == 2 && m_hotbarCount[m_hotbar] > 0) {
         ball(handX, handY, handZ, 0.10f, 0.18f, 0.28f, 0.16f);
     }
-    if (m_hotbarId[m_hotbar] == 1) {
-        const float tipX = handX + yawSin * 0.72f;
-        const float tipZ = handZ + yawCos * 0.72f;
-        const float backX = handX - yawSin * 0.28f;
-        const float backZ = handZ - yawCos * 0.28f;
-        tri(backX, handY, backZ, tipX, handY + 0.03f, tipZ, tipX, handY - 0.03f, tipZ, 0.28f, 0.18f, 0.10f);
-        tri(backX, handY, backZ, tipX, handY - 0.03f, tipZ, backX, handY - 0.04f, backZ, 0.22f, 0.14f, 0.08f);
-        ball(tipX, handY, tipZ, 0.025f, 0.35f, 0.35f, 0.36f);
-    }
     if (m_hotbarId[m_hotbar] == 3) {
         const float tipX = handX + yawSin * 0.55f;
         const float tipZ = handZ + yawCos * 0.55f;
@@ -2204,9 +4402,17 @@ void GameWindow::writeGrenades() {
         tri(handX - hx, handY - hy, handZ + hz, handX + hx, handY - hy, handZ + hz, handX + hx, handY + hy, handZ + hz, 0.50f, 0.36f, 0.20f);
         tri(handX - hx, handY - hy, handZ + hz, handX + hx, handY + hy, handZ + hz, handX - hx, handY + hy, handZ + hz, 0.50f, 0.36f, 0.20f);
     }
+    if (m_hotbarId[m_hotbar] == 5 && m_hotbarCount[m_hotbar] > 0) {
+        ball(handX, handY, handZ, 0.08f, 0.90f, 0.90f, 0.88f);
+    }
     for (int i = 0; i < 12; ++i) {
         if (m_shotLive[i]) {
             ball(m_shotX[i], m_shotY[i], m_shotZ[i], 0.035f, 0.85f, 0.72f, 0.28f);
+        }
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (m_mortarShellLive[i]) {
+            ball(m_mortarShellX[i], m_mortarShellY[i], m_mortarShellZ[i], 0.18f, 0.16f, 0.16f, 0.14f);
         }
     }
     m_grenadeCount = count;
@@ -2217,7 +4423,7 @@ void GameWindow::writeGrenades() {
     }
 }
 
-void GameWindow::setSoundVolume(const wchar_t* alias, int category, float x, float y, float z, bool keepAudible) {
+void GameWindow::setSoundVolume(const wchar_t* alias, int category, float x, float y, float z, bool keepAudible, float gain) {
     const float dx = x - m_playerX;
     const float dy = y - m_playerY;
     const float dz = z - m_playerZ;
@@ -2232,7 +4438,7 @@ void GameWindow::setSoundVolume(const wchar_t* alias, int category, float x, flo
     } else if (category == 2) {
         categoryVol *= static_cast<float>(m_volWalking) / 100.0f;
     }
-    int volume = static_cast<int>(categoryVol * atten * 1000.0f);
+    int volume = static_cast<int>(categoryVol * atten * gain * 1000.0f);
     if (volume < 0) {
         volume = 0;
     }
@@ -2244,7 +4450,7 @@ void GameWindow::setSoundVolume(const wchar_t* alias, int category, float x, flo
     mciSendStringW(command, nullptr, 0, nullptr);
 }
 
-void GameWindow::playSoundFile(const wchar_t* file, const wchar_t* alias, bool loop, int category, float x, float y, float z, bool keepAudible) {
+void GameWindow::playSoundFile(const wchar_t* file, const wchar_t* alias, bool loop, int category, float x, float y, float z, bool keepAudible, float gain) {
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     wchar_t* slash = wcsrchr(exe, L'\\');
@@ -2257,11 +4463,16 @@ void GameWindow::playSoundFile(const wchar_t* file, const wchar_t* alias, bool l
     wchar_t command[512] = {};
     swprintf_s(command, L"close %s", alias);
     mciSendStringW(command, nullptr, 0, nullptr);
-    swprintf_s(command, L"open \"%s\" type mpegvideo alias %s", path, alias);
+    const wchar_t* mediaType = L"mpegvideo";
+    const std::size_t fileLen = wcslen(file);
+    if (fileLen >= 4 && _wcsicmp(file + fileLen - 4, L".wav") == 0) {
+        mediaType = L"waveaudio";
+    }
+    swprintf_s(command, L"open \"%s\" type %s alias %s", path, mediaType, alias);
     if (mciSendStringW(command, nullptr, 0, nullptr) != 0) {
         return;
     }
-    setSoundVolume(alias, category, x, y, z, keepAudible);
+    setSoundVolume(alias, category, x, y, z, keepAudible, gain);
     swprintf_s(command, loop ? L"play %s repeat" : L"play %s from 0", alias);
     mciSendStringW(command, nullptr, 0, nullptr);
 }
@@ -2270,6 +4481,7 @@ void GameWindow::openAudioView() {
     if (m_audioHwnd) {
         ShowWindow(m_audioHwnd, SW_SHOW);
         SetForegroundWindow(m_audioHwnd);
+        syncMenuCursor();
         return;
     }
 
@@ -2304,6 +4516,7 @@ void GameWindow::openAudioView() {
     if (m_audioHwnd) {
         ShowWindow(m_audioHwnd, SW_SHOW);
     }
+    syncMenuCursor();
 }
 
 LRESULT CALLBACK GameWindow::audioProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2358,9 +4571,112 @@ LRESULT GameWindow::handleAudio(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
+        syncMenuCursor();
         return 0;
     case WM_DESTROY:
         m_audioHwnd = nullptr;
+        syncMenuCursor();
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void GameWindow::openAimView() {
+    if (m_aimHwnd) {
+        ShowWindow(m_aimHwnd, SW_SHOW);
+        SetForegroundWindow(m_aimHwnd);
+        syncMenuCursor();
+        return;
+    }
+
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW aimClass{};
+        aimClass.cbSize = sizeof(aimClass);
+        aimClass.lpfnWndProc = &GameWindow::aimProc;
+        aimClass.hInstance = m_instance;
+        aimClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        aimClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        aimClass.lpszClassName = L"Project1AimView";
+        RegisterClassExW(&aimClass);
+        registered = true;
+    }
+
+    RECT game{};
+    GetWindowRect(m_hwnd, &game);
+    CreateWindowExW(
+        WS_EX_APPWINDOW,
+        L"Project1AimView",
+        L"Aim",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        game.left + 40,
+        game.top + 60,
+        380,
+        190,
+        m_hwnd,
+        nullptr,
+        m_instance,
+        this);
+    if (m_aimHwnd) {
+        ShowWindow(m_aimHwnd, SW_SHOW);
+    }
+    syncMenuCursor();
+}
+
+LRESULT CALLBACK GameWindow::aimProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    GameWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* created = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = static_cast<GameWindow*>(created->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_aimHwnd = hwnd;
+    } else {
+        self = reinterpret_cast<GameWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!self) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    return self->handleAim(hwnd, msg, wp, lp);
+}
+
+LRESULT GameWindow::handleAim(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        const wchar_t* labels[] = {L"Scoped", L"Regular"};
+        const int values[] = {m_aimScoped, m_aimRegular};
+        for (int i = 0; i < 2; ++i) {
+            CreateWindowExW(0, L"STATIC", labels[i], WS_CHILD | WS_VISIBLE, 16, 18 + i * 60, 90, 20, hwnd, nullptr, m_instance, nullptr);
+            HWND slider = CreateWindowExW(
+                0, TRACKBAR_CLASSW, L"",
+                WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS,
+                110, 14 + i * 60, 230, 32,
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(4101 + i)),
+                m_instance, nullptr);
+            SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(1, 100));
+            SendMessageW(slider, TBM_SETPOS, TRUE, values[i]);
+        }
+        return 0;
+    }
+    case WM_HSCROLL: {
+        HWND slider = reinterpret_cast<HWND>(lp);
+        const int id = GetDlgCtrlID(slider);
+        const int pos = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
+        if (id == 4101) {
+            m_aimScoped = pos;
+        } else if (id == 4102) {
+            m_aimRegular = pos;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        syncMenuCursor();
+        return 0;
+    case WM_DESTROY:
+        m_aimHwnd = nullptr;
+        syncMenuCursor();
         return 0;
     default:
         break;
@@ -2395,37 +4711,868 @@ void GameWindow::spawnDigDirt(float x, float y, float z) {
 }
 
 void GameWindow::spawnBlast(float x, float y, float z) {
-    for (int i = 0; i < 48; ++i) {
-        m_blastLife[i] = 0.0f;
+    int slot = -1;
+    for (int i = 0; i < kBlastSlots; ++i) {
+        if (m_blastLife[i] <= 0.0f) {
+            slot = i;
+            break;
+        }
     }
-    m_blastX[0] = x;
-    m_blastY[0] = y;
-    m_blastZ[0] = z;
-    m_blastVX[0] = 0.0f;
-    m_blastVY[0] = 1.4f;
-    m_blastVZ[0] = 0.0f;
-    m_blastLife[0] = 0.45f;
-    m_blastSize[0] = 0.35f;
-    m_blastKind[0] = 0;
+    if (slot < 0) {
+        slot = 0;
+    }
+    m_blastX[slot] = x;
+    m_blastY[slot] = y;
+    m_blastZ[slot] = z;
+    m_blastVX[slot] = 0.0f;
+    m_blastVY[slot] = 1.4f;
+    m_blastVZ[slot] = 0.0f;
+    m_blastLife[slot] = 0.45f;
+    m_blastSize[slot] = 0.35f;
+    m_blastKind[slot] = 0;
 
-    for (int i = 1; i < 28; ++i) {
-        const float angle = static_cast<float>(i) * 0.73f;
-        const float lift = 3.2f + static_cast<float>(i % 5) * 0.55f;
+    int spawned = 0;
+    for (int i = 0; i < kBlastSlots && spawned < 27; ++i) {
+        if (m_blastLife[i] > 0.0f) {
+            continue;
+        }
+        const float angle = static_cast<float>(spawned) * 0.73f;
+        const float lift = 3.2f + static_cast<float>(spawned % 5) * 0.55f;
         m_blastX[i] = x;
         m_blastY[i] = y;
         m_blastZ[i] = z;
-        m_blastVX[i] = std::cos(angle) * (1.2f + static_cast<float>(i % 4) * 0.35f);
+        m_blastVX[i] = std::cos(angle) * (1.2f + static_cast<float>(spawned % 4) * 0.35f);
         m_blastVY[i] = lift;
-        m_blastVZ[i] = std::sin(angle) * (1.2f + static_cast<float>(i % 3) * 0.4f);
-        m_blastLife[i] = 0.7f + static_cast<float>(i % 4) * 0.08f;
-        m_blastSize[i] = 0.08f + static_cast<float>(i % 3) * 0.03f;
+        m_blastVZ[i] = std::sin(angle) * (1.2f + static_cast<float>(spawned % 3) * 0.4f);
+        m_blastLife[i] = 0.7f + static_cast<float>(spawned % 4) * 0.08f;
+        m_blastSize[i] = 0.08f + static_cast<float>(spawned % 3) * 0.03f;
         m_blastKind[i] = 1;
+        ++spawned;
+    }
+}
+
+void GameWindow::grantMortar() {
+    m_mortarReady = true;
+}
+
+void GameWindow::grantGas() {
+    m_gasReady = true;
+}
+
+void GameWindow::grantFire() {
+    m_fireReady = true;
+}
+
+void GameWindow::noteKillstreak() {
+    ++m_streakKills;
+    if (m_streakKills >= 8 && (m_streakKills % 8) == 0) {
+        grantMortar();
+    }
+    if (m_streakKills >= 12 && (m_streakKills % 12) == 0) {
+        grantGas();
+    }
+    if (m_streakKills >= 16 && (m_streakKills % 16) == 0) {
+        grantFire();
+    }
+}
+
+void GameWindow::updateMortarAim() {
+    float ox, oy, oz, dx, dy, dz;
+    aimRay(ox, oy, oz, dx, dy, dz);
+    float hitX = ox + dx * 18.0f;
+    float hitY = oy + dy * 18.0f;
+    float hitZ = oz + dz * 18.0f;
+    bool hit = false;
+    for (float t = 0.4f; t <= 48.0f; t += 0.18f) {
+        const float x = ox + dx * t;
+        const float y = oy + dy * t;
+        const float z = oz + dz * t;
+        float ground = 0.0f;
+        const bool groundHit = standAt(x, z, y + 1.0f, ground);
+        if ((groundHit && y <= ground + 0.12f) || sceneryBlocksShot(x, y, z)) {
+            hitX = x;
+            hitY = groundHit ? ground : y;
+            hitZ = z;
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        float ground = 0.0f;
+        if (standAt(hitX, hitZ, m_playerY + 2.0f, ground)) {
+            hitY = ground;
+        }
+    }
+    m_mortarX = hitX;
+    m_mortarY = hitY;
+    m_mortarZ = hitZ;
+}
+
+void GameWindow::placeMortarTargets() {
+    float placedX[6]{};
+    float placedZ[6]{};
+    for (int i = 0; i < 6; ++i) {
+        float x = m_mortarX;
+        float z = m_mortarZ;
+        for (int attempt = 0; attempt < 24; ++attempt) {
+            unsigned rx = 0;
+            unsigned rz = 0;
+            rand_s(&rx);
+            rand_s(&rz);
+            x = m_mortarX + (static_cast<float>(rx % 1000) / 999.0f - 0.5f) * 10.0f;
+            z = m_mortarZ + (static_cast<float>(rz % 1000) / 999.0f - 0.5f) * 10.0f;
+            bool farEnough = true;
+            for (int j = 0; j < i; ++j) {
+                const float ddx = x - placedX[j];
+                const float ddz = z - placedZ[j];
+                if (ddx * ddx + ddz * ddz < 2.4f * 2.4f) {
+                    farEnough = false;
+                    break;
+                }
+            }
+            if (farEnough) {
+                break;
+            }
+        }
+        placedX[i] = x;
+        placedZ[i] = z;
+        float ground = m_mortarY;
+        standAt(x, z, m_mortarY + 2.0f, ground);
+        m_mortarShotX[i] = x;
+        m_mortarShotY[i] = ground;
+        m_mortarShotZ[i] = z;
+        m_mortarShotLive[i] = true;
+        m_mortarShellLive[i] = false;
+    }
+}
+
+void GameWindow::startMortarStrike(float x, float y, float z, bool fromLocal) {
+    noteCombat();
+    m_mortarX = x;
+    m_mortarY = y;
+    m_mortarZ = z;
+    placeMortarTargets();
+    m_mortarInbound = true;
+    m_mortarFromLocal = fromLocal;
+    m_mortarWait = 9.0f;
+    m_mortarDropGap = 0.0f;
+    m_mortarDropped = 0;
+    m_jetLive = true;
+    m_jetTime = 0.0f;
+    m_jetX = x;
+    m_jetY = y;
+    m_jetZ = z;
+    if (fromLocal) {
+        playSoundFile(L"airstrike_jet.mp3", L"jet", false, 0, x, y, z, false, 1.15f);
+    }
+    if (fromLocal) {
+        sendWorldEvent(3, x, y, z);
+        sendWorldSound(2, x, y, z, 1.15f);
+        m_mortarReady = false;
+        m_mortarAiming = false;
+    }
+}
+
+void GameWindow::fireMortar() {
+    if (!m_mortarReady || !m_mortarAiming) {
+        return;
+    }
+    updateMortarAim();
+    startMortarStrike(m_mortarX, m_mortarY, m_mortarZ, true);
+}
+
+void GameWindow::updateMortar(float dt) {
+    if (m_jetLive) {
+        m_jetTime += dt;
+        setSoundVolume(L"jet", 0, m_jetX, m_jetY, m_jetZ, false, 1.15f);
+        if (m_jetTime >= 22.8f) {
+            stopSound(L"jet");
+            m_jetLive = false;
+        }
+    }
+    if (!m_mortarInbound) {
+        return;
+    }
+    if (m_mortarWait > 0.0f) {
+        m_mortarWait -= dt;
+        if (m_mortarWait > 0.0f) {
+            return;
+        }
+        m_mortarWait = 0.0f;
+        m_mortarDropGap = 0.0f;
+    }
+    if (m_mortarDropped < 6) {
+        for (int i = 0; i < 6; ++i) {
+            m_mortarShellX[i] = m_mortarShotX[i];
+            m_mortarShellY[i] = m_mortarShotY[i] + 46.0f;
+            m_mortarShellZ[i] = m_mortarShotZ[i];
+            m_mortarShellVY[i] = -78.0f;
+            m_mortarShellLive[i] = true;
+            m_mortarShotLive[i] = false;
+        }
+        m_mortarDropped = 6;
+    }
+    bool anyLive = m_mortarDropped < 6;
+    for (int i = 0; i < 6; ++i) {
+        if (!m_mortarShellLive[i]) {
+            continue;
+        }
+        anyLive = true;
+        m_mortarShellVY[i] -= kGravity * 4.0f * dt;
+        m_mortarShellY[i] += m_mortarShellVY[i] * dt;
+        float ground = m_mortarShotY[i];
+        standAt(m_mortarShellX[i], m_mortarShellZ[i], m_mortarShellY[i], ground);
+        if (m_mortarShellY[i] <= ground + 0.15f) {
+            m_mortarShellLive[i] = false;
+            if (m_mortarFromLocal) {
+                detonateMortar(m_mortarShellX[i], ground, m_mortarShellZ[i], true, m_playerId);
+            }
+        }
+    }
+    if (!anyLive) {
+        m_mortarInbound = false;
+        m_mortarFromLocal = false;
+    }
+}
+
+void GameWindow::updateGasAim() {
+    float ox, oy, oz, dx, dy, dz;
+    aimRay(ox, oy, oz, dx, dy, dz);
+    float hitX = ox + dx * 18.0f;
+    float hitY = oy + dy * 18.0f;
+    float hitZ = oz + dz * 18.0f;
+    bool hit = false;
+    for (float t = 0.4f; t <= 48.0f; t += 0.18f) {
+        const float x = ox + dx * t;
+        const float y = oy + dy * t;
+        const float z = oz + dz * t;
+        float ground = 0.0f;
+        const bool groundHit = standAt(x, z, y + 1.0f, ground);
+        if ((groundHit && y <= ground + 0.12f) || sceneryBlocksShot(x, y, z)) {
+            hitX = x;
+            hitY = groundHit ? ground : y;
+            hitZ = z;
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        float ground = 0.0f;
+        if (standAt(hitX, hitZ, m_playerY + 2.0f, ground)) {
+            hitY = ground;
+        }
+    }
+    m_gasAimX = hitX;
+    m_gasAimY = hitY;
+    m_gasAimZ = hitZ;
+}
+
+void GameWindow::startGasStrike(float x, float y, float z, bool fromLocal, int callerId) {
+    noteCombat();
+    m_gasDropX = x;
+    m_gasDropY = y;
+    m_gasDropZ = z;
+    m_gasInbound = true;
+    m_gasFromLocal = fromLocal;
+    m_gasCaller = callerId;
+    m_gasWait = 9.0f;
+    m_gasShellLive = false;
+    m_gasJetLive = true;
+    m_gasJetTime = 0.0f;
+    m_gasJetX = x;
+    m_gasJetY = y;
+    m_gasJetZ = z;
+    if (fromLocal) {
+        playSoundFile(L"airstrike_jet.mp3", L"gasjet", false, 0, x, y, z, false, kGasJetGain);
+    }
+    if (fromLocal) {
+        sendWorldEvent(4, x, y, z);
+        sendWorldSound(9, x, y, z, kGasJetGain);
+        m_gasReady = false;
+        m_gasAiming = false;
+    }
+}
+
+void GameWindow::fireGas() {
+    if (!m_gasReady || !m_gasAiming) {
+        return;
+    }
+    updateGasAim();
+    startGasStrike(m_gasAimX, m_gasAimY, m_gasAimZ, true, m_playerId);
+}
+
+void GameWindow::releaseGasCloud(float x, float y, float z, int callerId) {
+    int slot = -1;
+    for (int i = 0; i < kGasCanMax; ++i) {
+        if (!m_canLive[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = m_canCount % kGasCanMax;
+    }
+    m_canLive[slot] = true;
+    m_canX[slot] = x;
+    m_canY[slot] = y;
+    m_canZ[slot] = z;
+    if (slot + 1 > m_canCount) {
+        m_canCount = slot + 1;
+    }
+
+    int cloud = -1;
+    for (int i = 0; i < kGasCloudMax; ++i) {
+        if (!m_cloudLive[i]) {
+            cloud = i;
+            break;
+        }
+    }
+    if (cloud < 0) {
+        cloud = 0;
+        float oldest = m_cloudAge[0];
+        for (int i = 1; i < kGasCloudMax; ++i) {
+            if (m_cloudAge[i] > oldest) {
+                oldest = m_cloudAge[i];
+                cloud = i;
+            }
+        }
+    }
+    m_cloudLive[cloud] = true;
+    m_cloudX[cloud] = x;
+    m_cloudY[cloud] = y + 0.7f;
+    m_cloudZ[cloud] = z;
+    m_cloudAge[cloud] = 0.0f;
+    m_cloudCaller[cloud] = callerId;
+    for (int s = 0; s < kGasSphereCount; ++s) {
+        const float angle = static_cast<float>(s) * 2.399963f;
+        float ring = 0.35f;
+        float lift = 0.28f;
+        float size = 1.85f;
+        if (s < 12) {
+            ring = 0.25f + static_cast<float>(s) * 0.16f;
+            lift = 0.22f + static_cast<float>(s % 4) * 0.32f;
+            size = 1.70f + static_cast<float>(s % 3) * 0.22f;
+        } else {
+            const float t = static_cast<float>(s - 12) / static_cast<float>(kGasSphereCount - 13);
+            ring = 2.2f + t * 10.0f;
+            lift = 0.40f + static_cast<float>(s % 6) * 0.48f;
+            size = 2.35f + static_cast<float>(s % 5) * 0.34f;
+        }
+        m_cloudOffX[cloud][s] = std::cos(angle) * ring;
+        m_cloudOffY[cloud][s] = lift;
+        m_cloudOffZ[cloud][s] = std::sin(angle) * ring;
+        m_cloudSize[cloud][s] = size;
+    }
+}
+
+bool GameWindow::insideGas(float x, float y, float z) const {
+    for (int i = 0; i < kGasCloudMax; ++i) {
+        if (!m_cloudLive[i]) {
+            continue;
+        }
+        float radius = kGasRadius;
+        if (m_cloudAge[i] < kGasBloom) {
+            float bloom = m_cloudAge[i] / kGasBloom;
+            bloom = 1.0f - (1.0f - bloom) * (1.0f - bloom);
+            radius *= 0.28f + 0.72f * bloom;
+        }
+        if (m_cloudAge[i] > kGasLinger) {
+            const float fade = (m_cloudAge[i] - kGasLinger) / kGasFade;
+            radius *= fade < 1.0f ? (1.0f - fade) : 0.0f;
+        }
+        const float dx = x - m_cloudX[i];
+        const float dy = (y + 0.55f) - m_cloudY[i];
+        const float dz = z - m_cloudZ[i];
+        if (dx * dx + dz * dz <= radius * radius && dy > -1.2f && dy < 7.5f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void GameWindow::updateGas(float dt) {
+    m_gasPromptTime += dt;
+    if (m_gasJetLive) {
+        m_gasJetTime += dt;
+        setSoundVolume(L"gasjet", 0, m_gasJetX, m_gasJetY, m_gasJetZ, false, kGasJetGain);
+        if (m_gasJetTime >= 22.8f) {
+            stopSound(L"gasjet");
+            m_gasJetLive = false;
+        }
+    }
+    if (m_gasInbound) {
+        if (m_gasWait > 0.0f) {
+            m_gasWait -= dt;
+            if (m_gasWait <= 0.0f) {
+                m_gasWait = 0.0f;
+                m_gasShellY = m_gasDropY + 46.0f;
+                m_gasShellVY = -78.0f;
+                m_gasShellLive = true;
+            }
+        } else if (m_gasShellLive) {
+            m_gasShellVY -= kGravity * 4.0f * dt;
+            m_gasShellY += m_gasShellVY * dt;
+            float ground = m_gasDropY;
+            standAt(m_gasDropX, m_gasDropZ, m_gasShellY, ground);
+            if (m_gasShellY <= ground + 0.42f) {
+                m_gasShellLive = false;
+                m_gasInbound = false;
+                releaseGasCloud(m_gasDropX, ground, m_gasDropZ, m_gasCaller);
+                terrainExplode(m_gasDropX, ground, m_gasDropZ, kGasCraterRadius, kGasCraterDamage);
+                if (terrainMeshDirty()) {
+                    uploadTerrain();
+                }
+            }
+        }
+    }
+
+    bool gasAlive = false;
+    for (int i = 0; i < kGasCloudMax; ++i) {
+        if (!m_cloudLive[i]) {
+            continue;
+        }
+        m_cloudAge[i] += dt;
+        if (m_cloudAge[i] > kGasLinger) {
+            m_cloudX[i] += 0.42f * dt;
+            m_cloudZ[i] += 0.18f * dt;
+            m_cloudY[i] += 0.22f * dt;
+            for (int s = 0; s < kGasSphereCount; ++s) {
+                m_cloudOffX[i][s] *= 1.0f + dt * 0.18f;
+                m_cloudOffZ[i][s] *= 1.0f + dt * 0.18f;
+                m_cloudOffY[i][s] += dt * 0.12f;
+                m_cloudSize[i][s] *= 1.0f - dt * 0.08f;
+            }
+        }
+        if (m_cloudAge[i] >= kGasLinger + kGasFade) {
+            m_cloudLive[i] = false;
+            continue;
+        }
+        gasAlive = true;
+    }
+
+    const bool exposed = m_health > 0.0f && !m_gasMask && insideGas(m_playerX, m_playerY, m_playerZ);
+    if (exposed) {
+        m_gasHurtTime += dt;
+        if (m_gasHurtTime >= 1.0f) {
+            m_gasHurtTime -= 1.0f;
+            int caller = m_playerId;
+            for (int i = 0; i < kGasCloudMax; ++i) {
+                if (m_cloudLive[i] && insideGas(m_playerX, m_playerY, m_playerZ)) {
+                    caller = m_cloudCaller[i];
+                    break;
+                }
+            }
+            m_gasHurtBy = caller;
+            const float before = m_health;
+            hurtPlayer(kGasTickDamage);
+            if (before > 0.0f && m_health <= 0.0f && caller == m_playerId) {
+                ++m_kills;
+                noteKillstreak();
+                noteKill(m_playerId, 17);
+            }
+        }
+    } else {
+        m_gasHurtTime = 0.0f;
+    }
+
+    for (int dummy = 0; dummy < kDummyMax; ++dummy) {
+        if (!m_dummyLive[dummy] || m_dummyHealth[dummy] <= 0.0f) {
+            m_dummyGasTime[dummy] = 0.0f;
+            continue;
+        }
+        if (!insideGas(m_dummyX[dummy], m_dummyY[dummy], m_dummyZ[dummy])) {
+            m_dummyGasTime[dummy] = 0.0f;
+            continue;
+        }
+        m_dummyGasTime[dummy] += dt;
+        if (m_dummyGasTime[dummy] >= 1.0f) {
+            m_dummyGasTime[dummy] -= 1.0f;
+            hurtDummy(dummy, kGasTickDamage, 17);
+        }
+    }
+
+    for (int remote = 0; remote < kMaxRemotes; ++remote) {
+        const bool alive = m_remoteLive[remote] && m_remoteHealth[remote] > 0.0f;
+        if (m_remoteGasAlive[remote] && !alive) {
+            for (int i = 0; i < kGasCloudMax; ++i) {
+                if (!m_cloudLive[i] || m_cloudCaller[i] != m_playerId) {
+                    continue;
+                }
+                float radius = kGasRadius;
+                if (m_cloudAge[i] < kGasBloom) {
+                    float bloom = m_cloudAge[i] / kGasBloom;
+                    bloom = 1.0f - (1.0f - bloom) * (1.0f - bloom);
+                    radius *= 0.28f + 0.72f * bloom;
+                }
+                if (m_cloudAge[i] > kGasLinger) {
+                    const float fade = (m_cloudAge[i] - kGasLinger) / kGasFade;
+                    radius *= fade < 1.0f ? (1.0f - fade) : 0.0f;
+                }
+                const float dx = m_remoteX[remote] - m_cloudX[i];
+                const float dz = m_remoteZ[remote] - m_cloudZ[i];
+                if (dx * dx + dz * dz <= radius * radius) {
+                    ++m_kills;
+                    noteKillstreak();
+                    if (!remoteIsTeammate(remote)) {
+                        awardTeamKill();
+                    }
+                    noteKill(m_remoteId[remote], 17);
+                    break;
+                }
+            }
+        }
+        m_remoteGasAlive[remote] = alive;
+    }
+
+    if (!gasAlive) {
+        m_gasPromptTime = m_gasPromptTime;
+    }
+}
+
+void GameWindow::updateFireAim() {
+    float ox, oy, oz, dx, dy, dz;
+    aimRay(ox, oy, oz, dx, dy, dz);
+    float hitX = ox + dx * 18.0f;
+    float hitY = oy + dy * 18.0f;
+    float hitZ = oz + dz * 18.0f;
+    bool hit = false;
+    for (float t = 0.4f; t <= 48.0f; t += 0.18f) {
+        const float x = ox + dx * t;
+        const float y = oy + dy * t;
+        const float z = oz + dz * t;
+        float ground = 0.0f;
+        const bool groundHit = standAt(x, z, y + 1.0f, ground);
+        if ((groundHit && y <= ground + 0.12f) || sceneryBlocksShot(x, y, z)) {
+            hitX = x;
+            hitY = groundHit ? ground : y;
+            hitZ = z;
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        float ground = 0.0f;
+        if (standAt(hitX, hitZ, m_playerY + 2.0f, ground)) {
+            hitY = ground;
+        }
+    }
+    m_fireAimX = hitX;
+    m_fireAimY = hitY;
+    m_fireAimZ = hitZ;
+}
+
+void GameWindow::startFireStrike(float x, float y, float z, bool fromLocal, int callerId) {
+    noteCombat();
+    m_fireDropX = x;
+    m_fireDropY = y;
+    m_fireDropZ = z;
+    m_fireInbound = true;
+    m_fireFromLocal = fromLocal;
+    m_fireCaller = callerId;
+    m_fireWait = 9.0f;
+    m_fireShellLive = false;
+    m_fireJetLive = true;
+    m_fireJetTime = 0.0f;
+    m_fireJetX = x;
+    m_fireJetY = y;
+    m_fireJetZ = z;
+    if (fromLocal) {
+        playSoundFile(L"airstrike_jet.mp3", L"firejet", false, 0, x, y, z, false, kFireJetGain);
+        sendWorldEvent(5, x, y, z);
+        sendWorldSound(10, x, y, z, kFireJetGain);
+        m_fireReady = false;
+        m_fireAiming = false;
+    }
+}
+
+void GameWindow::fireFireBomb() {
+    if (!m_fireReady || !m_fireAiming) {
+        return;
+    }
+    updateFireAim();
+    startFireStrike(m_fireAimX, m_fireAimY, m_fireAimZ, true, m_playerId);
+}
+
+void GameWindow::releaseNapalm(float x, float y, float z, int callerId) {
+    int slot = -1;
+    for (int i = 0; i < kFireZoneMax; ++i) {
+        if (!m_fireLive[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+        float oldest = m_fireAge[0];
+        for (int i = 1; i < kFireZoneMax; ++i) {
+            if (m_fireAge[i] > oldest) {
+                oldest = m_fireAge[i];
+                slot = i;
+            }
+        }
+    }
+    m_fireLive[slot] = true;
+    m_fireX[slot] = x;
+    m_fireY[slot] = y;
+    m_fireZ[slot] = z;
+    m_fireAge[slot] = 0.0f;
+    m_fireZoneCaller[slot] = callerId;
+    for (int s = 0; s < kFireSphereCount; ++s) {
+        const float angle = static_cast<float>(s) * 2.399963f;
+        const float t = static_cast<float>(s) / static_cast<float>(kFireSphereCount - 1);
+        const float ring = 0.4f + t * 8.6f;
+        m_fireOffX[slot][s] = std::cos(angle) * ring;
+        m_fireOffY[slot][s] = 0.28f + static_cast<float>(s % 5) * 0.22f;
+        m_fireOffZ[slot][s] = std::sin(angle) * ring;
+        m_fireSize[slot][s] = 1.15f + static_cast<float>(s % 4) * 0.28f;
+    }
+}
+
+bool GameWindow::insideFire(float x, float y, float z) const {
+    for (int i = 0; i < kFireZoneMax; ++i) {
+        if (!m_fireLive[i] || m_fireAge[i] >= kFireDuration) {
+            continue;
+        }
+        const float dx = x - m_fireX[i];
+        const float dy = (y + 0.55f) - m_fireY[i];
+        const float dz = z - m_fireZ[i];
+        if (dx * dx + dz * dz <= kFireRadius * kFireRadius && dy > -1.2f && dy < 6.5f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void GameWindow::updateFire(float dt) {
+    if (m_fireJetLive) {
+        m_fireJetTime += dt;
+        setSoundVolume(L"firejet", 0, m_fireJetX, m_fireJetY, m_fireJetZ, false, kFireJetGain);
+        if (m_fireJetTime >= 22.8f) {
+            stopSound(L"firejet");
+            m_fireJetLive = false;
+        }
+    }
+    if (m_fireInbound) {
+        if (m_fireWait > 0.0f) {
+            m_fireWait -= dt;
+            if (m_fireWait <= 0.0f) {
+                m_fireWait = 0.0f;
+                m_fireShellY = m_fireDropY + 46.0f;
+                m_fireShellVY = -78.0f;
+                m_fireShellLive = true;
+            }
+        } else if (m_fireShellLive) {
+            m_fireShellVY -= kGravity * 4.0f * dt;
+            m_fireShellY += m_fireShellVY * dt;
+            float ground = m_fireDropY;
+            standAt(m_fireDropX, m_fireDropZ, m_fireShellY, ground);
+            if (m_fireShellY <= ground + 0.42f) {
+                m_fireShellLive = false;
+                m_fireInbound = false;
+                releaseNapalm(m_fireDropX, ground, m_fireDropZ, m_fireCaller);
+                spawnBlast(m_fireDropX, ground + 0.2f, m_fireDropZ);
+                wchar_t alias[16] = {};
+                swprintf_s(alias, L"bomb%d", std::abs(static_cast<int>(m_fireDropX * 3.0f + m_fireDropZ * 5.0f)) % 4);
+                playSoundFile(L"b2_bomb.wav", alias, false, 0, m_fireDropX, ground, m_fireDropZ, true);
+            }
+        }
+    }
+
+    for (int i = 0; i < kFireZoneMax; ++i) {
+        if (m_fireLive[i]) {
+            m_fireAge[i] += dt;
+        }
+    }
+
+    const bool burning = m_health > 0.0f && insideFire(m_playerX, m_playerY, m_playerZ);
+    if (burning) {
+        m_fireHurtTime += dt;
+        if (m_fireHurtTime >= 1.0f) {
+            m_fireHurtTime -= 1.0f;
+            int caller = m_playerId;
+            for (int i = 0; i < kFireZoneMax; ++i) {
+                if (m_fireLive[i]) {
+                    const float dx = m_playerX - m_fireX[i];
+                    const float dz = m_playerZ - m_fireZ[i];
+                    if (dx * dx + dz * dz <= kFireRadius * kFireRadius) {
+                        caller = m_fireZoneCaller[i];
+                        break;
+                    }
+                }
+            }
+            const float before = m_health;
+            hurtPlayer(kFireTickDamage);
+            if (before > 0.0f && m_health <= 0.0f && caller == m_playerId) {
+                ++m_kills;
+                noteKillstreak();
+                noteKill(m_playerId, 18);
+            }
+        }
+    } else {
+        m_fireHurtTime = 0.0f;
+    }
+
+    for (int dummy = 0; dummy < kDummyMax; ++dummy) {
+        if (!m_dummyLive[dummy] || m_dummyHealth[dummy] <= 0.0f) {
+            m_dummyFireTime[dummy] = 0.0f;
+            continue;
+        }
+        if (!insideFire(m_dummyX[dummy], m_dummyY[dummy], m_dummyZ[dummy])) {
+            m_dummyFireTime[dummy] = 0.0f;
+            continue;
+        }
+        m_dummyFireTime[dummy] += dt;
+        if (m_dummyFireTime[dummy] >= 1.0f) {
+            m_dummyFireTime[dummy] -= 1.0f;
+            hurtDummy(dummy, kFireTickDamage, 18);
+        }
+    }
+
+    for (int remote = 0; remote < kMaxRemotes; ++remote) {
+        const bool alive = m_remoteLive[remote] && m_remoteHealth[remote] > 0.0f;
+        if (m_remoteFireAlive[remote] && !alive) {
+            for (int i = 0; i < kFireZoneMax; ++i) {
+                if (!m_fireLive[i] || m_fireZoneCaller[i] != m_playerId) {
+                    continue;
+                }
+                const float dx = m_remoteX[remote] - m_fireX[i];
+                const float dz = m_remoteZ[remote] - m_fireZ[i];
+                if (dx * dx + dz * dz <= kFireRadius * kFireRadius) {
+                    ++m_kills;
+                    noteKillstreak();
+                    if (!remoteIsTeammate(remote)) {
+                        awardTeamKill();
+                    }
+                    noteKill(m_remoteId[remote], 18);
+                    break;
+                }
+            }
+        }
+        m_remoteFireAlive[remote] = alive;
+    }
+
+    for (int i = 0; i < kFireZoneMax; ++i) {
+        if (m_fireLive[i] && m_fireAge[i] >= kFireDuration) {
+            m_fireLive[i] = false;
+        }
+    }
+}
+
+void GameWindow::detonateMortar(float x, float y, float z, bool fromLocal, int callerId) {
+    terrainExplode(x, y, z, 2.4f, 40.0f);
+    buildingExplode(x, y, z, 2.4f, 40.0f);
+    destroyBlocksNear(x, y, z, 2.2f);
+    if (fromLocal) {
+        sendWorldEvent(2, x, y, z);
+    }
+    const float blastDx = m_playerX - x;
+    const float blastDy = (m_playerY + 0.5f) - y;
+    const float blastDz = m_playerZ - z;
+    const float blastDist = std::sqrt(blastDx * blastDx + blastDy * blastDy + blastDz * blastDz);
+    const float healthBefore = m_health;
+    if (blastDist < 8.0f) {
+        hurtPlayer(110.0f * (1.0f - blastDist / 8.0f));
+        if (fromLocal && healthBefore > 0.0f && m_health <= 0.0f) {
+            noteKill(m_playerId, 16);
+        }
+    }
+    for (int remote = 0; fromLocal && remote < kMaxRemotes; ++remote) {
+        if (!m_remoteLive[remote] || m_remoteHealth[remote] <= 0.0f) {
+            continue;
+        }
+        const float dx = m_remoteX[remote] - x;
+        const float dy = (m_remoteY[remote] + 0.5f) - y;
+        const float dz = m_remoteZ[remote] - z;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist >= 8.0f) {
+            continue;
+        }
+        const float damage = 110.0f * (1.0f - dist / 8.0f);
+        sendDamage(m_remoteId[remote], damage, 3, m_remoteX[remote], m_remoteY[remote] + 0.5f, m_remoteZ[remote]);
+        const float before = m_remoteHealth[remote];
+        m_remoteHealth[remote] -= damage;
+        if (m_remoteHealth[remote] < 0.0f) {
+            m_remoteHealth[remote] = 0.0f;
+        }
+        if (before > 0.0f && m_remoteHealth[remote] <= 0.0f) {
+            ++m_kills;
+            noteKillstreak();
+            if (!remoteIsTeammate(remote)) {
+                awardTeamKill();
+            }
+            noteKill(m_remoteId[remote], 16);
+        }
+        spawnBlood(m_remoteX[remote], m_remoteY[remote] + 0.6f, m_remoteZ[remote]);
+    }
+    for (int dummy = 0; dummy < kDummyMax; ++dummy) {
+        if (!m_dummyLive[dummy] || m_dummyHealth[dummy] <= 0.0f) {
+            continue;
+        }
+        const float dx = m_dummyX[dummy] - x;
+        const float dy = (m_dummyY[dummy] + 0.5f) - y;
+        const float dz = m_dummyZ[dummy] - z;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist >= 8.0f) {
+            continue;
+        }
+        hurtDummy(dummy, 110.0f * (1.0f - dist / 8.0f), 16);
+        spawnBlood(m_dummyX[dummy], m_dummyY[dummy] + 0.6f, m_dummyZ[dummy]);
+    }
+    spawnBlast(x, y + 0.2f, z);
+    spawnSmoke(x, y + 0.4f, z);
+    wchar_t alias[16] = {};
+    swprintf_s(alias, L"boom%d", std::abs(static_cast<int>(x * 3.0f + z * 5.0f)) % 6);
+    if (fromLocal) {
+        playSoundFile(L"granade_entity_explosion.mp3", alias, false, 0, x, y, z, true);
+        sendWorldSound(3, x, y, z);
+    }
+    if (terrainMeshDirty()) {
+        uploadTerrain();
+    }
+    if (buildingMeshDirty()) {
+        uploadScenery();
+    }
+}
+
+void GameWindow::addScorch(float x, float y, float z) {
+    if (m_scorchCount >= kScorchMax) {
+        for (int i = 1; i < kScorchMax; ++i) {
+            m_scorchX[i - 1] = m_scorchX[i];
+            m_scorchY[i - 1] = m_scorchY[i];
+            m_scorchZ[i - 1] = m_scorchZ[i];
+        }
+        m_scorchCount = kScorchMax - 1;
+    }
+    m_scorchX[m_scorchCount] = x;
+    m_scorchY[m_scorchCount] = y;
+    m_scorchZ[m_scorchCount] = z;
+    ++m_scorchCount;
+}
+
+void GameWindow::spawnSmoke(float x, float y, float z) {
+    int spawned = 0;
+    for (int i = 0; i < kBlastSlots && spawned < 10; ++i) {
+        if (m_blastLife[i] > 0.0f) {
+            continue;
+        }
+        const float angle = static_cast<float>(spawned) * 0.9f;
+        const float spread = 0.35f + static_cast<float>(spawned % 4) * 0.22f;
+        m_blastX[i] = x + std::cos(angle) * spread;
+        m_blastY[i] = y + static_cast<float>(spawned % 3) * 0.35f;
+        m_blastZ[i] = z + std::sin(angle) * spread;
+        m_blastVX[i] = std::cos(angle) * 0.35f;
+        m_blastVY[i] = 0.7f + static_cast<float>(spawned % 3) * 0.2f;
+        m_blastVZ[i] = std::sin(angle) * 0.35f;
+        m_blastLife[i] = 5.0f;
+        m_blastSize[i] = 0.35f + static_cast<float>(spawned % 3) * 0.12f;
+        m_blastKind[i] = 3;
+        ++spawned;
     }
 }
 
 void GameWindow::spawnBlood(float x, float y, float z) {
     int spawned = 0;
-    for (int i = 0; i < 48 && spawned < 14; ++i) {
+    for (int i = 0; i < kBlastSlots && spawned < 14; ++i) {
         if (m_blastLife[i] > 0.0f) {
             continue;
         }
@@ -2445,11 +5592,19 @@ void GameWindow::spawnBlood(float x, float y, float z) {
 }
 
 void GameWindow::updateBlast(float dt) {
-    for (int i = 0; i < 48; ++i) {
+    for (int i = 0; i < kBlastSlots; ++i) {
         if (m_blastLife[i] <= 0.0f) {
             continue;
         }
         m_blastLife[i] -= dt;
+        if (m_blastKind[i] == 3) {
+            m_blastX[i] += m_blastVX[i] * dt;
+            m_blastY[i] += m_blastVY[i] * dt;
+            m_blastZ[i] += m_blastVZ[i] * dt;
+            m_blastSize[i] += dt * 0.85f;
+            m_blastVY[i] += dt * 0.15f;
+            continue;
+        }
         m_blastVY[i] -= kGravity * dt;
         m_blastX[i] += m_blastVX[i] * dt;
         m_blastY[i] += m_blastVY[i] * dt;
@@ -2469,17 +5624,17 @@ void GameWindow::updateBlast(float dt) {
 }
 
 void GameWindow::writeBlast() {
-    Vertex verts[2048];
+    Vertex verts[kBlastVertexCapacity];
     unsigned count = 0;
     auto tri = [&](float x0, float y0, float z0, float x1, float y1, float z1, float x2, float y2, float z2, float r, float g, float b) {
-        if (count + 3 > 2048) {
+        if (count + 3 > kBlastVertexCapacity) {
             return;
         }
         verts[count++] = {x0, y0, z0, r, g, b};
         verts[count++] = {x1, y1, z1, r, g, b};
         verts[count++] = {x2, y2, z2, r, g, b};
     };
-    for (int i = 0; i < 48; ++i) {
+    for (int i = 0; i < kBlastSlots; ++i) {
         if (m_blastLife[i] <= 0.0f) {
             continue;
         }
@@ -2498,6 +5653,12 @@ void GameWindow::writeBlast() {
             r = 0.62f;
             g = 0.04f;
             b = 0.05f;
+        } else if (m_blastKind[i] == 3) {
+            const float age = 1.0f - (m_blastLife[i] / 5.0f);
+            const float shade = 0.62f - age * 0.28f;
+            r = shade;
+            g = shade;
+            b = shade + 0.02f;
         }
         tri(x, y + s, z, x + s, y, z, x, y, z + s, r, g, b);
         tri(x, y + s, z, x, y, z + s, x - s, y, z, r, g, b);
@@ -2516,8 +5677,134 @@ void GameWindow::writeBlast() {
     }
 }
 
+void GameWindow::writeGas() {
+    std::vector<Vertex> verts(kGasVertexCapacity);
+    unsigned count = 0;
+    auto tri = [&](float x0, float y0, float z0, float x1, float y1, float z1, float x2, float y2, float z2, float r, float g, float b) {
+        if (count + 3 > kGasVertexCapacity) {
+            return;
+        }
+        verts[count++] = {x0, y0, z0, r, g, b};
+        verts[count++] = {x1, y1, z1, r, g, b};
+        verts[count++] = {x2, y2, z2, r, g, b};
+    };
+    auto cylinder = [&](float x, float y, float z, float radius, float height) {
+        const int segs = 14;
+        for (int i = 0; i < segs; ++i) {
+            const float a0 = static_cast<float>(i) / static_cast<float>(segs) * 6.2831853f;
+            const float a1 = static_cast<float>(i + 1) / static_cast<float>(segs) * 6.2831853f;
+            const float x0 = x + std::cos(a0) * radius;
+            const float z0 = z + std::sin(a0) * radius;
+            const float x1 = x + std::cos(a1) * radius;
+            const float z1 = z + std::sin(a1) * radius;
+            const float band = (i % 2) == 0 ? 0.78f : 0.62f;
+            tri(x0, y, z0, x1, y, z1, x1, y + height, z1, 0.42f, band, 0.16f);
+            tri(x0, y, z0, x1, y + height, z1, x0, y + height, z0, 0.36f, band * 0.9f, 0.14f);
+            tri(x, y + height, z, x0, y + height, z0, x1, y + height, z1, 0.55f, 0.52f, 0.18f);
+            tri(x, y, z, x1, y, z1, x0, y, z0, 0.28f, 0.30f, 0.16f);
+        }
+    };
+    auto sphere = [&](float x, float y, float z, float radius, float r, float g, float b) {
+        const int slices = 8;
+        const int stacks = 6;
+        for (int stack = 0; stack < stacks; ++stack) {
+            const float v0 = static_cast<float>(stack) / static_cast<float>(stacks);
+            const float v1 = static_cast<float>(stack + 1) / static_cast<float>(stacks);
+            const float p0 = v0 * 3.14159265f;
+            const float p1 = v1 * 3.14159265f;
+            const float y0 = y + std::cos(p0) * radius;
+            const float y1 = y + std::cos(p1) * radius;
+            const float r0 = std::sin(p0) * radius;
+            const float r1 = std::sin(p1) * radius;
+            for (int slice = 0; slice < slices; ++slice) {
+                const float a0 = static_cast<float>(slice) / static_cast<float>(slices) * 6.2831853f;
+                const float a1 = static_cast<float>(slice + 1) / static_cast<float>(slices) * 6.2831853f;
+                const float x00 = x + std::cos(a0) * r0;
+                const float z00 = z + std::sin(a0) * r0;
+                const float x01 = x + std::cos(a1) * r0;
+                const float z01 = z + std::sin(a1) * r0;
+                const float x10 = x + std::cos(a0) * r1;
+                const float z10 = z + std::sin(a0) * r1;
+                const float x11 = x + std::cos(a1) * r1;
+                const float z11 = z + std::sin(a1) * r1;
+                tri(x00, y0, z00, x10, y1, z10, x11, y1, z11, r, g, b);
+                tri(x00, y0, z00, x11, y1, z11, x01, y0, z01, r, g, b);
+            }
+        }
+    };
+
+    for (int i = 0; i < kGasCanMax; ++i) {
+        if (m_canLive[i]) {
+            cylinder(m_canX[i], m_canY[i], m_canZ[i], 0.28f, 0.86f);
+        }
+    }
+    if (m_gasShellLive) {
+        cylinder(m_gasDropX, m_gasShellY, m_gasDropZ, 0.28f, 0.86f);
+    }
+    if (m_fireShellLive) {
+        sphere(m_fireDropX, m_fireShellY, m_fireDropZ, 0.42f, 0.18f, 0.16f, 0.14f);
+        sphere(m_fireDropX, m_fireShellY + 0.18f, m_fireDropZ, 0.22f, 0.72f, 0.28f, 0.08f);
+    }
+    m_gasCanCount = count;
+    m_fireSolidCount = 0;
+
+    for (int i = 0; i < kGasCloudMax; ++i) {
+        if (!m_cloudLive[i]) {
+            continue;
+        }
+        float fade = 1.0f;
+        if (m_cloudAge[i] > kGasLinger) {
+            fade = 1.0f - (m_cloudAge[i] - kGasLinger) / kGasFade;
+            if (fade < 0.0f) {
+                fade = 0.0f;
+            }
+        }
+        const float shade = 0.78f + 0.16f * fade;
+        float bloom = 1.0f;
+        if (m_cloudAge[i] < kGasBloom) {
+            bloom = m_cloudAge[i] / kGasBloom;
+            bloom = 1.0f - (1.0f - bloom) * (1.0f - bloom);
+        }
+        for (int s = 0; s < kGasSphereCount; ++s) {
+            const float puff = 0.35f + 0.65f * bloom;
+            sphere(m_cloudX[i] + m_cloudOffX[i][s] * bloom,
+                   m_cloudY[i] + m_cloudOffY[i][s] * (0.45f + 0.55f * bloom),
+                   m_cloudZ[i] + m_cloudOffZ[i][s] * bloom,
+                   m_cloudSize[i][s] * puff, 0.96f, shade, 0.14f);
+        }
+    }
+    m_gasCloudCount = count - m_gasCanCount;
+
+    const unsigned fireStart = count;
+    for (int i = 0; i < kFireZoneMax; ++i) {
+        if (!m_fireLive[i]) {
+            continue;
+        }
+        const float life = 1.0f - m_fireAge[i] / kFireDuration;
+        const float fade = life > 0.0f ? life : 0.0f;
+        for (int s = 0; s < kFireSphereCount; ++s) {
+            const float flicker = 0.86f + 0.14f * std::sin(m_fireAge[i] * 9.0f + static_cast<float>(s));
+            const float heat = (s % 3) == 0 ? 0.98f : 0.86f;
+            sphere(m_fireX[i] + m_fireOffX[i][s],
+                   m_fireY[i] + m_fireOffY[i][s] * flicker,
+                   m_fireZ[i] + m_fireOffZ[i][s],
+                   m_fireSize[i][s] * (0.72f + 0.28f * fade) * flicker,
+                   heat, 0.28f + 0.22f * fade, 0.05f);
+        }
+    }
+    m_fireGlowCount = count - fireStart;
+
+    if (count > 0) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(m_context->Map(m_gasVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+            m_context->Unmap(m_gasVB.Get(), 0);
+        }
+    }
+}
+
 void GameWindow::writeHud() {
-    Vertex verts[4096];
+    std::vector<Vertex> verts(kHudVertexCapacity);
     unsigned count = 0;
     const float width = static_cast<float>(m_clientW);
     const float height = static_cast<float>(m_clientH);
@@ -2525,7 +5812,7 @@ void GameWindow::writeHud() {
     auto ndcX = [&](float px) { return px / width * 2.0f - 1.0f; };
     auto ndcY = [&](float py) { return 1.0f - py / height * 2.0f; };
     auto quad = [&](float x, float y, float w, float h, float r, float g, float b) {
-        if (count + 6 > 4096) {
+        if (count + 6 > kHudVertexCapacity) {
             return;
         }
         const float x0 = ndcX(x);
@@ -2578,6 +5865,103 @@ void GameWindow::writeHud() {
             drawDigit(value, x, y, scale, 0.95f, 0.95f, 0.92f);
         }
     };
+    auto drawScore = [&](int value, float x, float y, float scale, float r, float g, float b) {
+        if (value < 0) {
+            value = 0;
+        }
+        if (value > 999) {
+            value = 999;
+        }
+        char digitsText[4] = {};
+        sprintf_s(digitsText, "%d", value);
+        float cursor = x;
+        for (int i = 0; digitsText[i] != '\0'; ++i) {
+            drawDigit(digitsText[i] - '0', cursor, y, scale, r, g, b);
+            cursor += scale * 3.4f;
+        }
+    };
+    const unsigned char letters[26][5] = {
+        {0x0E,0x11,0x1F,0x11,0x11},{0x1E,0x11,0x1E,0x11,0x1E},{0x0E,0x11,0x10,0x11,0x0E},{0x1E,0x11,0x11,0x11,0x1E},
+        {0x1F,0x10,0x1E,0x10,0x1F},{0x1F,0x10,0x1E,0x10,0x10},{0x0E,0x11,0x17,0x11,0x0E},{0x11,0x11,0x1F,0x11,0x11},
+        {0x0E,0x04,0x04,0x04,0x0E},{0x01,0x01,0x01,0x11,0x0E},{0x11,0x12,0x1C,0x12,0x11},{0x10,0x10,0x10,0x10,0x1F},
+        {0x11,0x1B,0x15,0x11,0x11},{0x11,0x19,0x15,0x13,0x11},{0x0E,0x11,0x11,0x11,0x0E},{0x1E,0x11,0x1E,0x10,0x10},
+        {0x0E,0x11,0x11,0x15,0x0E},{0x1E,0x11,0x1E,0x12,0x11},{0x0F,0x10,0x0E,0x01,0x1E},{0x1F,0x04,0x04,0x04,0x04},
+        {0x11,0x11,0x11,0x11,0x0E},{0x11,0x11,0x11,0x0A,0x04},{0x11,0x11,0x15,0x1B,0x11},{0x11,0x0A,0x04,0x0A,0x11},
+        {0x11,0x0A,0x04,0x04,0x04},{0x1F,0x02,0x04,0x08,0x1F},
+    };
+    auto drawChar = [&](char ch, float x, float y, float scale, float r, float g, float b) {
+        if (ch >= 'a' && ch <= 'z') {
+            ch = static_cast<char>(ch - 'a' + 'A');
+        }
+        if (ch < 'A' || ch > 'Z') {
+            return;
+        }
+        const unsigned char* rows = letters[ch - 'A'];
+        for (int row = 0; row < 5; ++row) {
+            for (int col = 0; col < 5; ++col) {
+                if (rows[row] & (1 << (4 - col))) {
+                    quad(x + col * scale, y + row * scale, scale - 0.4f, scale - 0.4f, r, g, b);
+                }
+            }
+        }
+    };
+    auto drawText = [&](const char* text, float x, float y, float scale, float r, float g, float b) {
+        float cursor = x;
+        for (int i = 0; text[i] != '\0'; ++i) {
+            if (text[i] == ' ' || text[i] == '_') {
+                cursor += scale * 3.0f;
+                continue;
+            }
+            if (text[i] >= '0' && text[i] <= '9') {
+                drawDigit(text[i] - '0', cursor, y, scale, r, g, b);
+                cursor += scale * 4.0f;
+                continue;
+            }
+            drawChar(text[i], cursor, y, scale, r, g, b);
+            cursor += scale * 6.0f;
+        }
+    };
+    auto textWidthOf = [&](const char* text, float scale) {
+        float textW = 0.0f;
+        for (int c = 0; text[c] != '\0'; ++c) {
+            if (text[c] == ' ' || text[c] == '_') {
+                textW += scale * 3.0f;
+            } else if (text[c] >= '0' && text[c] <= '9') {
+                textW += scale * 4.0f;
+            } else {
+                textW += scale * 6.0f;
+            }
+        }
+        return textW;
+    };
+
+    if (m_winTimer > 0.0f) {
+        const char* result = "DRAW";
+        float rr = 0.96f;
+        float rg = 0.96f;
+        float rb = 0.96f;
+        if (m_winTeam == kTeamRed) {
+            result = "RED WINS";
+            rr = 0.95f;
+            rg = 0.28f;
+            rb = 0.24f;
+        } else if (m_winTeam == kTeamBlue) {
+            result = "BLUE WINS";
+            rr = 0.30f;
+            rg = 0.58f;
+            rb = 0.98f;
+        }
+        const float scale = 8.0f;
+        const float resultW = textWidthOf(result, scale);
+        drawText(result, (width - resultW) * 0.5f, height * 0.5f - 28.0f, scale, rr, rg, rb);
+        m_hudCount = count;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (count > 0 && SUCCEEDED(m_context->Map(m_hudVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+            m_context->Unmap(m_hudVB.Get(), 0);
+        }
+        return;
+    }
 
     const float slot = 54.0f;
     const float gap = 8.0f;
@@ -2595,30 +5979,285 @@ void GameWindow::writeHud() {
         quad(x, barY, slot, slot, 0.08f, 0.09f, 0.11f);
         drawDigit(i + 1, x + 4.0f, barY + 4.0f, 3.0f, 0.75f, 0.78f, 0.82f);
         if (m_hotbarId[i] == 1) {
-            quad(x + 12.0f, barY + 24.0f, 30.0f, 6.0f, 0.42f, 0.28f, 0.14f);
+            drawText(weaponDef(m_weaponIndex).shortName, x + 8.0f, barY + 18.0f, 1.7f, 0.90f, 0.90f, 0.86f);
+            drawNumber(m_mag[m_weaponIndex], x + 8.0f, barY + 36.0f, 2.2f);
+            drawText("INF", x + 30.0f, barY + 38.0f, 1.4f, 0.72f, 0.74f, 0.70f);
         }
         if (m_hotbarId[i] == 2) {
             quad(x + 16.0f, barY + 16.0f, 22.0f, 22.0f, 0.22f, 0.38f, 0.20f);
             drawNumber(m_hotbarCount[i], x + 28.0f, barY + 36.0f, 3.0f);
         }
-        if (m_hotbarId[i] == 3) {
-            quad(x + 24.0f, barY + 14.0f, 6.0f, 28.0f, 0.45f, 0.32f, 0.16f);
-            quad(x + 16.0f, barY + 34.0f, 22.0f, 8.0f, 0.55f, 0.56f, 0.58f);
-        }
-        if (m_hotbarId[i] == 4) {
-            quad(x + 10.0f, barY + 22.0f, 34.0f, 14.0f, 0.62f, 0.48f, 0.28f);
+        if (m_hotbarId[i] == 5) {
+            quad(x + 14.0f, barY + 16.0f, 26.0f, 22.0f, 0.90f, 0.90f, 0.88f);
+            quad(x + 24.0f, barY + 18.0f, 6.0f, 18.0f, 0.78f, 0.16f, 0.16f);
+            quad(x + 18.0f, barY + 24.0f, 18.0f, 6.0f, 0.78f, 0.16f, 0.16f);
+            drawNumber(m_hotbarCount[i], x + 28.0f, barY + 36.0f, 3.0f);
         }
     }
 
-    if (m_hotbarId[m_hotbar] == 1) {
+    {
+        quad(width * 0.5f - 150.0f, 14.0f, 300.0f, 36.0f, 0.08f, 0.08f, 0.10f);
+        drawText("BLUE", width * 0.5f - 138.0f, 22.0f, 2.2f, 0.35f, 0.62f, 0.98f);
+        drawScore(m_blueScore, width * 0.5f - 78.0f, 20.0f, 3.0f, 0.55f, 0.75f, 1.0f);
+        drawText("RED", width * 0.5f + 28.0f, 22.0f, 2.2f, 0.95f, 0.32f, 0.28f);
+        drawScore(m_redScore, width * 0.5f + 78.0f, 20.0f, 3.0f, 1.0f, 0.45f, 0.40f);
+        if (m_team == kTeamRed) {
+            drawText("TEAM RED", 18.0f, 42.0f, 2.0f, 0.95f, 0.32f, 0.28f);
+        } else {
+            drawText("TEAM BLUE", 18.0f, 42.0f, 2.0f, 0.35f, 0.62f, 0.98f);
+        }
+        const int matchSec = static_cast<int>(m_matchLeft + 0.5f);
+        const int matchMin = matchSec / 60;
+        const int matchRem = matchSec % 60;
+        drawNumber(matchMin, width * 0.5f - 36.0f, 54.0f, 2.2f);
+        drawText(":", width * 0.5f - 8.0f, 54.0f, 2.2f, 0.92f, 0.92f, 0.88f);
+        drawDigit(matchRem / 10, width * 0.5f + 4.0f, 54.0f, 2.2f, 0.95f, 0.95f, 0.92f);
+        drawDigit(matchRem % 10, width * 0.5f + 4.0f + 2.2f * 3.4f, 54.0f, 2.2f, 0.95f, 0.95f, 0.92f);
+        if (m_mortarReady && !m_loadoutOpen) {
+            const char* prompt = m_mortarAiming ? "CLICK U TO FIRE MORTAR" : "click u for mortar strike";
+            float textW = 0.0f;
+            for (int c = 0; prompt[c] != '\0'; ++c) {
+                textW += (prompt[c] == ' ' || prompt[c] == '_') ? 6.0f : 12.0f;
+            }
+            const float promptX = (width - textW) * 0.5f;
+            quad(promptX - 12.0f, 54.0f, textW + 24.0f, 22.0f, 0.18f, 0.05f, 0.05f);
+            drawText(prompt, promptX, 58.0f, 2.0f, 0.98f, 0.86f, 0.28f);
+        }
+        if (m_gasReady && !m_loadoutOpen) {
+            const char* prompt = m_gasAiming ? "CLICK Y TO DROP GAS" : "click y for gas strike";
+            float textW = 0.0f;
+            for (int c = 0; prompt[c] != '\0'; ++c) {
+                textW += (prompt[c] == ' ' || prompt[c] == '_') ? 6.0f : 12.0f;
+            }
+            const float promptX = (width - textW) * 0.5f;
+            const float promptY = m_mortarReady ? 80.0f : 54.0f;
+            quad(promptX - 12.0f, promptY, textW + 24.0f, 22.0f, 0.16f, 0.14f, 0.04f);
+            drawText(prompt, promptX, promptY + 4.0f, 2.0f, 0.95f, 0.88f, 0.22f);
+        }
+        if (m_fireReady && !m_loadoutOpen) {
+            const char* prompt = m_fireAiming ? "CLICK H TO DROP FIREBOMB" : "click h for firebomb";
+            float textW = 0.0f;
+            for (int c = 0; prompt[c] != '\0'; ++c) {
+                textW += (prompt[c] == ' ' || prompt[c] == '_') ? 6.0f : 12.0f;
+            }
+            const float promptX = (width - textW) * 0.5f;
+            float promptY = 54.0f;
+            if (m_mortarReady) {
+                promptY += 26.0f;
+            }
+            if (m_gasReady) {
+                promptY += 26.0f;
+            }
+            quad(promptX - 12.0f, promptY, textW + 24.0f, 22.0f, 0.20f, 0.08f, 0.03f);
+            drawText(prompt, promptX, promptY + 4.0f, 2.0f, 0.98f, 0.52f, 0.16f);
+        }
+        {
+            const float streakX = 18.0f;
+            const float streakY = height - 86.0f;
+            float streakW = 360.0f;
+            if (streakX + streakW > barX - 16.0f) {
+                streakW = barX - 16.0f - streakX;
+            }
+            if (streakW < 180.0f) {
+                streakW = 180.0f;
+            }
+            const float streakH = 14.0f;
+            int cycle = 0;
+            if (m_streakKills > 0) {
+                cycle = ((m_streakKills - 1) % 16) + 1;
+            }
+            const float fill = static_cast<float>(cycle) / 16.0f;
+            quad(streakX - 6.0f, streakY - 22.0f, streakW + 12.0f, 58.0f, 0.06f, 0.06f, 0.07f);
+            drawText("KILLS", streakX, streakY - 18.0f, 1.6f, 0.86f, 0.86f, 0.82f);
+            drawScore(m_kills, streakX + 62.0f, streakY - 20.0f, 2.2f, 0.98f, 0.86f, 0.32f);
+            quad(streakX, streakY, streakW, streakH, 0.14f, 0.14f, 0.16f);
+            quad(streakX, streakY, streakW * fill, streakH, 0.92f, 0.42f, 0.12f);
+            const int marks[3] = {8, 12, 16};
+            const char* names[3] = {"MORTAR", "GAS", "FIREBOMB"};
+            for (int i = 0; i < 3; ++i) {
+                const float markX = streakX + streakW * (static_cast<float>(marks[i]) / 16.0f);
+                const bool lit = cycle >= marks[i] || (m_streakKills >= marks[i] && cycle == 16);
+                quad(markX - 1.0f, streakY - 3.0f, 2.0f, streakH + 6.0f, lit ? 0.98f : 0.55f, lit ? 0.82f : 0.55f, lit ? 0.28f : 0.50f);
+                float nameW = 0.0f;
+                for (int c = 0; names[i][c] != '\0'; ++c) {
+                    nameW += 7.2f;
+                }
+                float nameX = markX - nameW * 0.5f;
+                if (i == 0) {
+                    nameX = streakX + streakW * 0.50f - nameW * 0.5f;
+                }
+                if (nameX < streakX) {
+                    nameX = streakX;
+                }
+                if (nameX + nameW > streakX + streakW) {
+                    nameX = streakX + streakW - nameW;
+                }
+                drawText(names[i], nameX, streakY + 18.0f, 1.2f, lit ? 0.98f : 0.62f, lit ? 0.78f : 0.62f, lit ? 0.28f : 0.58f);
+            }
+        }
+        if (insideGas(m_playerX, m_playerY, m_playerZ) && !m_gasMask && !m_loadoutOpen) {
+            const char* prompt = "PRESS G TO EQUIP GAS MASK";
+            float textW = 0.0f;
+            for (int c = 0; prompt[c] != '\0'; ++c) {
+                textW += (prompt[c] == ' ' || prompt[c] == '_') ? 6.0f : 12.0f;
+            }
+            const float promptX = (width - textW) * 0.5f;
+            const bool flashRed = std::fmod(m_gasPromptTime, 0.40f) < 0.20f;
+            const float pr = flashRed ? 0.98f : 0.98f;
+            const float pg = flashRed ? 0.16f : 0.96f;
+            const float pb = flashRed ? 0.12f : 0.96f;
+            quad(promptX - 12.0f, 108.0f, textW + 24.0f, 24.0f, flashRed ? 0.28f : 0.12f, flashRed ? 0.04f : 0.12f, flashRed ? 0.04f : 0.12f);
+            drawText(prompt, promptX, 112.0f, 2.0f, pr, pg, pb);
+        }
+        if (m_unstuckWarn > 0.0f && !m_loadoutOpen) {
+            const char* warn = "you will respawn at your teams base";
+            float textW = 0.0f;
+            for (int c = 0; warn[c] != '\0'; ++c) {
+                textW += (warn[c] == ' ' || warn[c] == '_') ? 6.0f : 12.0f;
+            }
+            const float warnX = (width - textW) * 0.5f;
+            quad(warnX - 12.0f, 82.0f, textW + 24.0f, 22.0f, 0.22f, 0.06f, 0.05f);
+            drawText(warn, warnX, 86.0f, 2.0f, 0.98f, 0.78f, 0.28f);
+        }
+    }
+    {
+        const DirectX::XMMATRIX viewProj = DirectX::XMLoadFloat4x4(&m_hudViewProj);
+        for (int i = 0; i < kMaxRemotes; ++i) {
+            if (!m_remoteLive[i] || m_remoteHealth[i] <= 0.0f) {
+                continue;
+            }
+            const DirectX::XMVECTOR world = DirectX::XMVectorSet(m_remoteX[i], m_remoteY[i] + 1.18f, m_remoteZ[i], 1.0f);
+            const DirectX::XMVECTOR clip = DirectX::XMVector3TransformCoord(world, viewProj);
+            const float ndcX = DirectX::XMVectorGetX(clip);
+            const float ndcY = DirectX::XMVectorGetY(clip);
+            const float ndcZ = DirectX::XMVectorGetZ(clip);
+            if (ndcZ < 0.0f || ndcZ > 1.0f || ndcX < -1.1f || ndcX > 1.1f || ndcY < -1.1f || ndcY > 1.1f) {
+                continue;
+            }
+            char label[48];
+            const char* name = m_remoteName[i][0] ? m_remoteName[i] : "PLAYER";
+            if (m_wallhack) {
+                sprintf_s(label, "%s  %d", name, m_remoteKills[i]);
+            } else {
+                strncpy_s(label, name, _TRUNCATE);
+            }
+            const float sx = (ndcX * 0.5f + 0.5f) * width;
+            const float sy = (0.5f - ndcY * 0.5f) * height;
+            float textW = 0.0f;
+            for (int c = 0; label[c] != '\0'; ++c) {
+                textW += (label[c] == ' ' || label[c] == '_') ? 6.0f : 12.0f;
+            }
+            const bool red = m_remoteTeam[i] == kTeamRed;
+            drawText(label, sx - textW * 0.5f, sy - 10.0f, 2.0f, red ? 0.95f : 0.40f, red ? 0.32f : 0.62f, red ? 0.28f : 0.98f);
+        }
+        for (int i = 0; i < kDummyMax; ++i) {
+            if (!m_dummyLive[i] || m_dummyHealth[i] <= 0.0f) {
+                continue;
+            }
+            const DirectX::XMVECTOR world = DirectX::XMVectorSet(m_dummyX[i], m_dummyY[i] + 1.18f, m_dummyZ[i], 1.0f);
+            const DirectX::XMVECTOR clip = DirectX::XMVector3TransformCoord(world, viewProj);
+            const float ndcX = DirectX::XMVectorGetX(clip);
+            const float ndcY = DirectX::XMVectorGetY(clip);
+            const float ndcZ = DirectX::XMVectorGetZ(clip);
+            if (ndcZ < 0.0f || ndcZ > 1.0f || ndcX < -1.1f || ndcX > 1.1f || ndcY < -1.1f || ndcY > 1.1f) {
+                continue;
+            }
+            const float sx = (ndcX * 0.5f + 0.5f) * width;
+            const float sy = (0.5f - ndcY * 0.5f) * height;
+            const bool red = m_dummyTeamOf[i] == kTeamRed;
+            drawText("DUMMY", sx - 30.0f, sy - 10.0f, 2.0f, red ? 0.95f : 0.40f, red ? 0.32f : 0.62f, red ? 0.28f : 0.98f);
+        }
+        auto reviveSign = [&](float x, float y, float z) {
+            const DirectX::XMVECTOR world = DirectX::XMVectorSet(x, y + 0.72f, z, 1.0f);
+            const DirectX::XMVECTOR clip = DirectX::XMVector3TransformCoord(world, viewProj);
+            const float ndcX = DirectX::XMVectorGetX(clip);
+            const float ndcY = DirectX::XMVectorGetY(clip);
+            const float ndcZ = DirectX::XMVectorGetZ(clip);
+            if (ndcZ < 0.0f || ndcZ > 1.0f || ndcX < -1.15f || ndcX > 1.15f || ndcY < -1.15f || ndcY > 1.15f) {
+                return;
+            }
+            const float sx = (ndcX * 0.5f + 0.5f) * width;
+            const float sy = (0.5f - ndcY * 0.5f) * height;
+            quad(sx - 7.0f, sy - 7.0f, 14.0f, 14.0f, 0.08f, 0.28f, 0.10f);
+            quad(sx - 1.5f, sy - 5.0f, 3.0f, 10.0f, 0.28f, 0.95f, 0.34f);
+            quad(sx - 5.0f, sy - 1.5f, 10.0f, 3.0f, 0.28f, 0.95f, 0.34f);
+        };
+        for (int i = 0; i < kMaxRemotes; ++i) {
+            if (m_remoteLive[i] && m_remoteHealth[i] <= 0.0f && m_remoteRevivable[i] && remoteIsTeammate(i)) {
+                reviveSign(m_remoteX[i], m_remoteY[i], m_remoteZ[i]);
+            }
+        }
+        for (int i = 0; i < kDummyMax; ++i) {
+            if (m_dummyLive[i] && m_dummyHealth[i] <= 0.0f && m_dummyRevivable[i] && dummyIsTeammate(i)) {
+                reviveSign(m_dummyX[i], m_dummyY[i], m_dummyZ[i]);
+            }
+        }
+    }
+
+    const bool scoped = m_aiming && m_hotbarId[m_hotbar] == 1 && !m_loadoutOpen && !m_inventoryOpen && weaponDef(m_weaponIndex).sniper;
+    if (m_gasMask && !scoped && !m_loadoutOpen && !m_inventoryOpen) {
+        const float cy = height * 0.5f;
+        const float radius = (width < height ? width : height) * 0.28f;
+        const float radiusSq = radius * radius;
+        const float leftCx = width * 0.5f - radius * 0.72f;
+        const float rightCx = width * 0.5f + radius * 0.72f;
+        for (float y = 0.0f; y < height; y += 3.0f) {
+            const float dy = (y + 1.5f) - cy;
+            const float inside = radiusSq - dy * dy;
+            if (inside <= 0.0f) {
+                quad(0.0f, y, width, 4.0f, 0.03f, 0.03f, 0.03f);
+                continue;
+            }
+            const float half = std::sqrt(inside);
+            const float left0 = leftCx - half;
+            const float left1 = leftCx + half;
+            const float right0 = rightCx - half;
+            const float right1 = rightCx + half;
+            if (left0 > 0.0f) {
+                quad(0.0f, y, left0, 4.0f, 0.03f, 0.03f, 0.03f);
+            }
+            if (right0 > left1) {
+                quad(left1, y, right0 - left1, 4.0f, 0.03f, 0.03f, 0.03f);
+            }
+            if (right1 < width) {
+                quad(right1, y, width - right1, 4.0f, 0.03f, 0.03f, 0.03f);
+            }
+        }
+    }
+    if (scoped) {
         const float cx = width * 0.5f;
         const float cy = height * 0.5f;
-        const float gap = m_aiming ? 4.0f : 7.0f;
-        const float arm = m_aiming ? 9.0f : 8.0f;
+        const float radius = (width < height ? width : height) * 0.42f;
+        const float radiusSq = radius * radius;
+        for (float y = 0.0f; y < height; y += 2.0f) {
+            const float dy = (y + 1.0f) - cy;
+            const float inside = radiusSq - dy * dy;
+            if (inside <= 0.0f) {
+                quad(0.0f, y, width, 3.0f, 0.02f, 0.02f, 0.02f);
+                continue;
+            }
+            const float half = std::sqrt(inside);
+            const float left = cx - half;
+            const float rightEdge = cx + half;
+            if (left > 0.0f) {
+                quad(0.0f, y, left, 3.0f, 0.02f, 0.02f, 0.02f);
+            }
+            if (rightEdge < width) {
+                quad(rightEdge, y, width - rightEdge, 3.0f, 0.02f, 0.02f, 0.02f);
+            }
+        }
+        quad(cx - radius, cy - 1.0f, radius * 2.0f, 2.0f, 0.05f, 0.05f, 0.05f);
+        quad(cx - 1.0f, cy - radius, 2.0f, radius * 2.0f, 0.05f, 0.05f, 0.05f);
+        quad(cx - 3.0f, cy - 3.0f, 6.0f, 6.0f, 0.82f, 0.12f, 0.10f);
+    } else if (m_hotbarId[m_hotbar] == 1 && !m_loadoutOpen && !m_inventoryOpen) {
+        const float cx = width * 0.5f;
+        const float cy = height * 0.5f;
+        const float gap = m_aiming ? 4.0f : 6.0f;
+        const float arm = m_aiming ? 8.0f : 8.0f;
         const float thick = 2.0f;
-        const float cr = 0.95f;
-        const float cg = 0.95f;
-        const float cb = 0.92f;
+        const float cr = m_crossR;
+        const float cg = m_crossG;
+        const float cb = m_crossB;
         quad(cx - gap - arm, cy - thick * 0.5f, arm, thick, cr, cg, cb);
         quad(cx + gap, cy - thick * 0.5f, arm, thick, cr, cg, cb);
         quad(cx - thick * 0.5f, cy - gap - arm, thick, arm, cr, cg, cb);
@@ -2642,6 +6281,121 @@ void GameWindow::writeHud() {
         quad(cx + mark + 1.0f, cy + mark - 2.0f, 2.0f, 5.0f, hr, hg, hb);
     }
 
+    if (m_loadoutOpen) {
+        quad(0.0f, 0.0f, width, height, 0.04f, 0.05f, 0.07f);
+        quad(0.0f, 0.0f, width, 54.0f, 0.08f, 0.09f, 0.12f);
+        drawText("LOADOUT", 28.0f, 18.0f, 3.2f, 0.95f, 0.78f, 0.28f);
+        drawText("PRESS B TO CLOSE", width - 250.0f, 22.0f, 2.0f, 0.70f, 0.72f, 0.76f);
+
+        const float cardW = 148.0f;
+        const float cardH = 78.0f;
+        const float gridX = 28.0f;
+        const float gridY = 78.0f;
+        for (int i = 0; i < kWeaponCount; ++i) {
+            const int col = i % 3;
+            const int row = i / 3;
+            const float x = gridX + static_cast<float>(col) * (cardW + 10.0f);
+            const float y = gridY + static_cast<float>(row) * (cardH + 10.0f);
+            const bool selected = i == m_weaponIndex;
+            const bool hover = m_loadoutMouseX >= static_cast<int>(x) && m_loadoutMouseX <= static_cast<int>(x + cardW) &&
+                               m_loadoutMouseY >= static_cast<int>(y) && m_loadoutMouseY <= static_cast<int>(y + cardH);
+            quad(x, y, cardW, cardH, selected ? 0.22f : (hover ? 0.16f : 0.10f), selected ? 0.18f : 0.11f, selected ? 0.08f : 0.13f);
+            quad(x, y, 4.0f, cardH, selected ? 0.95f : 0.28f, selected ? 0.72f : 0.30f, selected ? 0.22f : 0.34f);
+            drawText(weaponDef(i).name, x + 12.0f, y + 16.0f, 1.8f, 0.94f, 0.94f, 0.90f);
+            drawText(weaponDef(i).automatic ? "AUTO" : "SEMI", x + 12.0f, y + 42.0f, 1.6f, weaponDef(i).automatic ? 0.95f : 0.55f, weaponDef(i).automatic ? 0.55f : 0.78f, 0.28f);
+        }
+
+        const float equipX = width * 0.5f - 110.0f;
+        quad(equipX, height - 168.0f, 220.0f, 36.0f, 0.72f, 0.48f, 0.12f);
+        drawText("EQUIP SLOT 1", equipX + 32.0f, height - 158.0f, 1.8f, 0.08f, 0.08f, 0.08f);
+        drawText(weaponDef(m_weaponIndex).name, width * 0.5f - 80.0f, height - 204.0f, 2.2f, 0.95f, 0.95f, 0.92f);
+    }
+
+    if (m_leaderboardOpen) {
+        const float panelW = 360.0f;
+        const float panelH = 280.0f;
+        const float panelX = (width - panelW) * 0.5f;
+        const float panelY = (height - panelH) * 0.5f;
+        quad(panelX, panelY, panelW, panelH, 0.06f, 0.07f, 0.09f);
+        drawText("LEADERBOARD", panelX + 96.0f, panelY + 14.0f, 2.0f, 0.95f, 0.92f, 0.78f);
+        drawText(m_playerName, panelX + 24.0f, panelY + 48.0f, 1.8f, m_team == kTeamRed ? 0.95f : 0.40f, m_team == kTeamRed ? 0.32f : 0.62f, m_team == kTeamRed ? 0.28f : 0.98f);
+        drawNumber(m_kills, panelX + 280.0f, panelY + 48.0f, 2.0f);
+        float rowY = panelY + 74.0f;
+        for (int i = 0; i < kMaxRemotes; ++i) {
+            if (!m_remoteLive[i]) {
+                continue;
+            }
+            const char* label = m_remoteName[i][0] ? m_remoteName[i] : "PLAYER";
+            const bool red = m_remoteTeam[i] == kTeamRed;
+            drawText(label, panelX + 24.0f, rowY, 1.8f, red ? 0.95f : 0.40f, red ? 0.32f : 0.62f, red ? 0.28f : 0.98f);
+            drawNumber(m_remoteKills[i], panelX + 280.0f, rowY, 2.0f);
+            rowY += 24.0f;
+        }
+    }
+
+    if (m_killNoticeTime > 0.0f && m_killNotice[0] != '\0') {
+        char notice[48];
+        sprintf_s(notice, "You Killed: %s", m_killNotice);
+        float noticeW = 0.0f;
+        for (int c = 0; notice[c] != '\0'; ++c) {
+            noticeW += (notice[c] == ' ' || notice[c] == '_') ? 6.0f : 12.0f;
+        }
+        drawText(notice, (width - noticeW) * 0.5f, height - 92.0f, 2.0f, 0.95f, 0.16f, 0.14f);
+    }
+
+    if (!m_dead) {
+        bool canHelp = false;
+        for (int i = 0; i < kMaxRemotes && !canHelp; ++i) {
+            if (!m_remoteLive[i] || m_remoteHealth[i] > 0.0f || !m_remoteRevivable[i] || !remoteIsTeammate(i)) {
+                continue;
+            }
+            const float dx = m_remoteX[i] - m_playerX;
+            const float dy = m_remoteY[i] - m_playerY;
+            const float dz = m_remoteZ[i] - m_playerZ;
+            if (dx * dx + dy * dy + dz * dz <= 100.0f) {
+                canHelp = true;
+            }
+        }
+        for (int i = 0; i < kDummyMax && !canHelp; ++i) {
+            if (!m_dummyLive[i] || m_dummyHealth[i] > 0.0f || !m_dummyRevivable[i] || !dummyIsTeammate(i)) {
+                continue;
+            }
+            const float dx = m_dummyX[i] - m_playerX;
+            const float dy = m_dummyY[i] - m_playerY;
+            const float dz = m_dummyZ[i] - m_playerZ;
+            if (dx * dx + dy * dy + dz * dz <= 100.0f) {
+                canHelp = true;
+            }
+        }
+        if (canHelp || m_reviveTime > 0.0f) {
+            drawText("HOLD E TO REVIVE", width * 0.5f - 96.0f, height * 0.5f + 36.0f, 2.0f, 0.28f, 0.92f, 0.34f);
+            const float barW = 220.0f;
+            const float barX = (width - barW) * 0.5f;
+            const float fill = m_reviveTime / kReviveSeconds;
+            quad(barX, height * 0.5f + 58.0f, barW, 12.0f, 0.08f, 0.10f, 0.08f);
+            quad(barX, height * 0.5f + 58.0f, barW * (fill > 1.0f ? 1.0f : fill), 12.0f, 0.24f, 0.90f, 0.32f);
+        }
+    }
+
+    if (m_countdown > 0.0f || m_goTime > 0.0f) {
+        if (m_goTime > 0.0f) {
+            const char* go = "GO";
+            const float goW = textWidthOf(go, 8.0f);
+            drawText(go, (width - goW) * 0.5f, height * 0.5f - 28.0f, 8.0f, 0.96f, 0.94f, 0.78f);
+        } else {
+            int shown = static_cast<int>(std::ceil(m_countdown));
+            if (shown < 1) {
+                shown = 1;
+            }
+            if (shown > 5) {
+                shown = 5;
+            }
+            char digit[2] = {static_cast<char>('0' + shown), '\0'};
+            const float digitW = textWidthOf(digit, 8.0f);
+            drawText(digit, (width - digitW) * 0.5f, height * 0.5f - 28.0f, 8.0f, 0.96f, 0.94f, 0.78f);
+        }
+    }
+
     if (m_inventoryOpen) {
         const float panelW = 280.0f;
         const float panelH = 220.0f;
@@ -2662,10 +6416,100 @@ void GameWindow::writeHud() {
         }
     }
 
+    if (m_loadoutOpen || m_inventoryOpen) {
+        const float cx = static_cast<float>(m_loadoutMouseX);
+        const float cy = static_cast<float>(m_loadoutMouseY);
+        quad(cx, cy, 3.0f, 18.0f, 0.98f, 0.98f, 0.96f);
+        quad(cx, cy, 14.0f, 3.0f, 0.98f, 0.98f, 0.96f);
+        quad(cx + 3.0f, cy + 3.0f, 3.0f, 12.0f, 0.10f, 0.10f, 0.10f);
+        quad(cx + 3.0f, cy + 3.0f, 9.0f, 3.0f, 0.10f, 0.10f, 0.10f);
+        quad(cx + 6.0f, cy + 6.0f, 3.0f, 8.0f, 0.98f, 0.98f, 0.96f);
+        quad(cx + 6.0f, cy + 10.0f, 7.0f, 3.0f, 0.98f, 0.98f, 0.96f);
+    }
+
+    if (m_feedCount > 0) {
+        auto textWidth = [&](const char* text, float scale) {
+            float widthPx = 0.0f;
+            for (int c = 0; text && text[c] != '\0'; ++c) {
+                if (text[c] == ' ' || text[c] == '_') {
+                    widthPx += scale * 3.0f;
+                } else if (text[c] >= '0' && text[c] <= '9') {
+                    widthPx += scale * 4.0f;
+                } else {
+                    widthPx += scale * 6.0f;
+                }
+            }
+            return widthPx;
+        };
+        const float scale = 1.7f;
+        float feedY = 16.0f;
+        for (int i = m_feedCount - 1; i >= 0; --i) {
+            const char* killer = nameForId(m_feedKiller[i]);
+            const char* victim = nameForId(m_feedVictim[i]);
+            const char* weaponName = killWeaponName(m_feedWeapon[i]);
+            const float killerW = textWidth(killer, scale);
+            const float weaponW = textWidth(weaponName, scale);
+            const float victimW = textWidth(victim, scale);
+            const float gap = 10.0f;
+            const float rowW = killerW + gap + weaponW + gap + victimW;
+            const float rowX = width - 18.0f - rowW;
+            const bool killerRed = teamForId(m_feedKiller[i]) == kTeamRed;
+            const bool victimRed = teamForId(m_feedVictim[i]) == kTeamRed;
+            quad(rowX - 8.0f, feedY - 3.0f, rowW + 16.0f, 16.0f, 0.05f, 0.05f, 0.06f);
+            drawText(killer, rowX, feedY, scale, killerRed ? 0.95f : 0.40f, killerRed ? 0.32f : 0.62f, killerRed ? 0.28f : 0.98f);
+            drawText(weaponName, rowX + killerW + gap, feedY, scale, 0.86f, 0.86f, 0.82f);
+            drawText(victim, rowX + killerW + gap + weaponW + gap, feedY, scale, victimRed ? 0.95f : 0.40f, victimRed ? 0.32f : 0.62f, victimRed ? 0.28f : 0.98f);
+            feedY += 18.0f;
+        }
+    }
+
+    if (m_dead) {
+        quad(width * 0.5f - 220.0f, height * 0.5f - 78.0f, 440.0f, 196.0f, 0.06f, 0.02f, 0.02f);
+        const char* died = "You died nigga";
+        float diedW = 0.0f;
+        for (int c = 0; died[c] != '\0'; ++c) {
+            diedW += (died[c] == ' ' || died[c] == '_') ? 12.0f : 24.0f;
+        }
+        drawText(died, (width - diedW) * 0.5f, height * 0.5f - 48.0f, 4.0f, 0.95f, 0.12f, 0.10f);
+        const char* spaceHint = "PRESS SPACE TO RESPAWN";
+        float spaceW = 0.0f;
+        for (int c = 0; spaceHint[c] != '\0'; ++c) {
+            spaceW += (spaceHint[c] == ' ' || spaceHint[c] == '_') ? 6.0f : 12.0f;
+        }
+        drawText(spaceHint, (width - spaceW) * 0.5f, height * 0.5f + 8.0f, 2.0f, 0.92f, 0.90f, 0.86f);
+        if (m_canRevive) {
+            drawText("TEAMMATES CAN REVIVE YOU", width * 0.5f - 144.0f, height * 0.5f + 32.0f, 1.8f, 0.28f, 0.92f, 0.34f);
+        }
+        const float boxX = width * 0.5f - 118.0f;
+        const float boxY = height * 0.5f + 58.0f;
+        quad(boxX, boxY, 22.0f, 22.0f, 0.18f, 0.18f, 0.18f);
+        quad(boxX + 3.0f, boxY + 3.0f, 16.0f, 16.0f, 0.08f, 0.08f, 0.08f);
+        if (m_autoRespawn) {
+            quad(boxX + 6.0f, boxY + 6.0f, 10.0f, 10.0f, 0.90f, 0.18f, 0.14f);
+        }
+        drawText("AUTO RESPAWN", boxX + 32.0f, boxY + 4.0f, 2.0f, 0.92f, 0.90f, 0.86f);
+        if (m_autoRespawn) {
+            float left = 3.0f - m_deathTime;
+            if (left < 0.0f) {
+                left = 0.0f;
+            }
+            const char* wait = "RESPAWNING";
+            float waitW = 0.0f;
+            for (int c = 0; wait[c] != '\0'; ++c) {
+                waitW += 12.0f;
+            }
+            drawText(wait, (width - waitW) * 0.5f, boxY + 36.0f, 2.0f, 0.95f, 0.42f, 0.28f);
+            drawNumber(static_cast<int>(left + 0.99f), width * 0.5f + 70.0f, boxY + 34.0f, 2.4f);
+        }
+    }
+
+    drawText("FPS", width - 92.0f, height - 28.0f, 1.8f, 0.86f, 0.90f, 0.78f);
+    drawScore(m_fps, width - 52.0f, height - 30.0f, 2.0f, 0.95f, 0.95f, 0.88f);
+
     m_hudCount = count;
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (count > 0 && SUCCEEDED(m_context->Map(m_hudVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        std::memcpy(mapped.pData, verts, sizeof(Vertex) * count);
+        std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
         m_context->Unmap(m_hudVB.Get(), 0);
     }
 }
@@ -2688,45 +6532,84 @@ void GameWindow::render() {
         }
     }
     m_qpcLast = now.QuadPart;
-    updatePlayer(dt);
-    updateDig(dt);
-    updateNetwork();
-    updateGrenades(dt);
-    updateShots(dt);
-    updateBlast(dt);
+    m_fpsFrames += 1;
+    m_fpsTime += dt;
+    if (m_fpsTime >= 0.25f) {
+        m_fps = static_cast<int>(static_cast<float>(m_fpsFrames) / m_fpsTime + 0.5f);
+        m_fpsFrames = 0;
+        m_fpsTime = 0.0f;
+    }
+    updateFrontEnd(dt);
+    if (m_screen == GameScreen::Playing) {
+        updatePlayer(dt);
+        updateDig(dt);
+        updateNetwork();
+        updateRemotePlayers(dt);
+        updateGrenades(dt);
+        updateShots(dt);
+        updateBlast(dt);
+        updateWeather(dt);
+    } else if (m_screen == GameScreen::Pause || (m_screen == GameScreen::Settings && m_settingsFromPause)) {
+        updateNetwork();
+        updateWeather(dt);
+    }
+    if (m_screen == GameScreen::Playing && !m_roundLocked) {
+        const bool localClock = m_hosting || m_sockets[0] == INVALID_SOCKET;
+        if (m_countdown > 0.0f) {
+            if (localClock) {
+                m_countdown -= dt;
+                if (m_countdown <= 0.0f) {
+                    m_countdown = 0.0f;
+                    m_goTime = 0.75f;
+                }
+            }
+        } else if (m_goTime > 0.0f) {
+            m_goTime -= dt;
+            if (m_goTime < 0.0f) {
+                m_goTime = 0.0f;
+            }
+        }
+        if (m_countdown <= 0.0f) {
+            m_matchLeft -= dt;
+            if (m_matchLeft <= 0.0f) {
+                m_matchLeft = 0.0f;
+                if (localClock) {
+                    finishMatch();
+                }
+            }
+        }
+    }
+    if (m_winTimer > 0.0f) {
+        m_winTimer -= dt;
+        if (m_winTimer <= 0.0f) {
+            m_winTimer = 0.0f;
+            m_roundLocked = false;
+            if (m_hosting || m_sockets[0] == INVALID_SOCKET) {
+                unsigned seed = 1;
+                rand_s(&seed);
+                beginRound(seed);
+            }
+        }
+    }
     if (terrainMeshDirty()) {
         uploadTerrain();
     }
-
-    const float pitchSin = std::sin(m_pitch);
-    const float pitchCos = std::cos(m_pitch);
-    const float yawSin = std::sin(m_yaw);
-    const float yawCos = std::cos(m_yaw);
-    const DirectX::XMVECTOR lookForward = DirectX::XMVectorSet(yawSin * pitchCos, pitchSin, yawCos * pitchCos, 0.0f);
-    const DirectX::XMVECTOR lookRight = DirectX::XMVectorSet(yawCos, 0.0f, -yawSin, 0.0f);
-    const float shoulderY = m_playerY + playerHeight() * 0.82f;
-    DirectX::XMVECTOR eye = DirectX::XMVectorSet(m_playerX, shoulderY, m_playerZ, 1.0f);
-    const float shoulderBack = m_aiming ? 1.15f : kShoulderBack;
-    const float shoulderRight = m_aiming ? 0.28f : kShoulderRight;
-    eye = DirectX::XMVectorSubtract(eye, DirectX::XMVectorScale(lookForward, shoulderBack));
-    eye = DirectX::XMVectorAdd(eye, DirectX::XMVectorScale(lookRight, shoulderRight));
-    eye = DirectX::XMVectorAdd(eye, DirectX::XMVectorSet(0.0f, kShoulderLift, 0.0f, 0.0f));
-    const TerrainSupport eyeGround = terrainSupport(DirectX::XMVectorGetX(eye), DirectX::XMVectorGetZ(eye));
-    const float eyeFloor = eyeGround.hit ? eyeGround.height + 0.12f : 0.12f;
-    if (DirectX::XMVectorGetY(eye) < eyeFloor) {
-        eye = DirectX::XMVectorSetY(eye, eyeFloor);
+    if (buildingMeshDirty()) {
+        uploadScenery();
     }
-    const DirectX::XMVECTOR target = DirectX::XMVectorAdd(
-        DirectX::XMVectorSet(m_playerX, shoulderY, m_playerZ, 1.0f),
-        DirectX::XMVectorScale(lookForward, 4.0f));
-    const DirectX::XMVECTOR forward = DirectX::XMVector3Normalize(DirectX::XMVectorSubtract(target, eye));
-    const DirectX::XMVECTOR right = lookRight;
+
+    float eyeXf = 0.0f, eyeYf = 0.0f, eyeZf = 0.0f, fwdX = 0.0f, fwdY = 0.0f, fwdZ = 0.0f, rightXf = 0.0f, rightZf = 0.0f, fov = kFovY;
+    viewPose(eyeXf, eyeYf, eyeZf, fwdX, fwdY, fwdZ, rightXf, rightZf, fov);
+    const DirectX::XMVECTOR eye = DirectX::XMVectorSet(eyeXf, eyeYf, eyeZf, 1.0f);
+    const DirectX::XMVECTOR forward = DirectX::XMVectorSet(fwdX, fwdY, fwdZ, 0.0f);
+    const DirectX::XMVECTOR right = DirectX::XMVectorSet(rightXf, 0.0f, rightZf, 0.0f);
     const DirectX::XMVECTOR up = DirectX::XMVector3Cross(forward, right);
+    const DirectX::XMVECTOR target = DirectX::XMVectorAdd(eye, forward);
     const float aspect = m_clientH > 0 ? static_cast<float>(m_clientW) / static_cast<float>(m_clientH) : 1.0f;
-    const float fov = m_aiming ? 0.62f : kFovY;
     const DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH(eye, target, DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
     const DirectX::XMMATRIX projection = DirectX::XMMatrixPerspectiveFovLH(fov, aspect, 0.05f, 2000.0f);
     const DirectX::XMMATRIX viewProj = DirectX::XMMatrixMultiply(view, projection);
+    DirectX::XMStoreFloat4x4(&m_hudViewProj, viewProj);
 
     FrameCB frame{};
     DirectX::XMStoreFloat4x4(&frame.viewProj, viewProj);
@@ -2737,6 +6620,25 @@ void GameWindow::render() {
     frame.tanHalf = std::tan(fov * 0.5f);
     frame.sunDir = {kSunDirX, kSunDirY, kSunDirZ};
     frame.sunPad = 0.0f;
+    frame.saturation = 1.0f;
+    float buildX = 0.0f, buildZ = 0.0f, buildYaw = 0.0f, buildBase = 0.0f;
+    sceneryBuildingFrame(0, buildX, buildZ, buildYaw, buildBase);
+    frame.build0 = {buildX, buildZ, buildYaw, buildBase};
+    sceneryBuildingFrame(1, buildX, buildZ, buildYaw, buildBase);
+    frame.build1 = {buildX, buildZ, buildYaw, buildBase};
+    frame.boxCount = static_cast<float>(m_shadowBoxCount);
+    frame.camPos = {eyeXf, eyeYf, eyeZf};
+    frame.weather = static_cast<float>(m_weather);
+    if (m_screen == GameScreen::Playing && m_countdown > 0.0f) {
+        float t = 1.0f - m_countdown / kCountdownSeconds;
+        if (t < 0.0f) {
+            t = 0.0f;
+        }
+        if (t > 1.0f) {
+            t = 1.0f;
+        }
+        frame.saturation = 0.12f + 0.88f * t;
+    }
 
     auto upload = [&](float sky) {
         frame.sky = sky;
@@ -2748,7 +6650,16 @@ void GameWindow::render() {
         m_context->Unmap(m_frameCB.Get(), 0);
     };
 
-    const float clear[4] = {0.45f, 0.68f, 0.92f, 1.0f};
+    float clear[4] = {0.45f, 0.68f, 0.92f, 1.0f};
+    if (m_weather == kWeatherFog) {
+        clear[0] = 0.58f;
+        clear[1] = 0.60f;
+        clear[2] = 0.62f;
+    } else if (m_weather == kWeatherRain) {
+        clear[0] = 0.38f;
+        clear[1] = 0.40f;
+        clear[2] = 0.42f;
+    }
     m_context->ClearRenderTargetView(m_target.Get(), clear);
     m_context->ClearDepthStencilView(m_depthView.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
 
@@ -2765,6 +6676,10 @@ void GameWindow::render() {
     ID3D11Buffer* constants = m_frameCB.Get();
     m_context->VSSetConstantBuffers(0, 1, &constants);
     m_context->PSSetConstantBuffers(0, 1, &constants);
+    ID3D11ShaderResourceView* shadowViews[4] = {m_heightSRV.Get(), m_buildSRV[0].Get(), m_buildSRV[1].Get(), m_shadowBoxSRV.Get()};
+    m_context->PSSetShaderResources(0, 4, shadowViews);
+    ID3D11SamplerState* shadowSamp = m_shadowSamp.Get();
+    m_context->PSSetSamplers(0, 1, &shadowSamp);
 
     const UINT stride = sizeof(Vertex);
     const UINT offset = 0;
@@ -2781,9 +6696,11 @@ void GameWindow::render() {
     m_context->IASetIndexBuffer(m_floorIB.Get(), DXGI_FORMAT_R32_UINT, 0);
     m_context->DrawIndexed(m_floorIndexCount, 0, 0);
 
-    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
-    m_context->IASetVertexBuffers(0, 1, m_axisVB.GetAddressOf(), &stride, &offset);
-    m_context->Draw(m_axisCount, 0);
+    if (m_sceneryCount > 0) {
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, m_sceneryVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_sceneryCount, 0);
+    }
 
     updateBlockPreview();
     writeBlocks();
@@ -2798,31 +6715,129 @@ void GameWindow::render() {
         m_context->Draw(m_outlineCount, 0);
     }
 
-    writePlayerModel();
-    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    m_context->IASetVertexBuffers(0, 1, m_playerVB.GetAddressOf(), &stride, &offset);
-    m_context->Draw(m_playerCount, 0);
-    drawRemotePlayers();
+    const bool scopedView = m_aiming && m_hotbarId[m_hotbar] == 1 && !m_loadoutOpen && weaponDef(m_weaponIndex).sniper;
+    const bool showWorldActors = m_screen == GameScreen::Playing || m_screen == GameScreen::Pause || (m_screen == GameScreen::Settings && m_settingsFromPause);
+    if (showWorldActors && (m_dead || (!m_firstPerson && !scopedView))) {
+        writePlayerModel();
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, m_playerVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_playerCount, 0);
+    }
+    if (showWorldActors) {
+        drawRemotePlayers();
+    }
 
     writeGrenades();
     if (m_grenadeCount > 0) {
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_context->IASetVertexBuffers(0, 1, m_grenadeVB.GetAddressOf(), &stride, &offset);
         m_context->Draw(m_grenadeCount, 0);
     }
 
+    if (showWorldActors && !m_loadoutOpen && !m_dead && m_winTimer <= 0.0f) {
+        writeWeapons();
+        if (m_weaponCount > 0) {
+            m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_context->IASetVertexBuffers(0, 1, m_weaponVB.GetAddressOf(), &stride, &offset);
+            m_context->Draw(m_weaponCount, 0);
+        }
+    }
+
+    writeRain();
+    if (m_rainCount > 0) {
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, m_rainVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_rainCount, 0);
+    }
+
     writeBlast();
     if (m_blastCount > 0) {
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_context->IASetVertexBuffers(0, 1, m_blastVB.GetAddressOf(), &stride, &offset);
         m_context->Draw(m_blastCount, 0);
     }
 
-    writeHud();
-    upload(2.0f);
+    writeGas();
+    if (m_gasCanCount > 0) {
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, m_gasVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_gasCanCount, 0);
+    }
+    if (m_gasCloudCount > 0) {
+        float alpha = 0.34f;
+        for (int i = 0; i < kGasCloudMax; ++i) {
+            if (!m_cloudLive[i] || m_cloudAge[i] <= kGasLinger) {
+                continue;
+            }
+            const float fade = 1.0f - (m_cloudAge[i] - kGasLinger) / kGasFade;
+            const float cloudAlpha = 0.34f * (fade > 0.0f ? fade : 0.0f);
+            if (cloudAlpha < alpha) {
+                alpha = cloudAlpha;
+            }
+        }
+        frame.sky = 3.0f;
+        frame.sunPad = alpha;
+        D3D11_MAPPED_SUBRESOURCE gasMapped{};
+        if (SUCCEEDED(m_context->Map(m_frameCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &gasMapped))) {
+            std::memcpy(gasMapped.pData, &frame, sizeof(frame));
+            m_context->Unmap(m_frameCB.Get(), 0);
+        }
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->OMSetBlendState(m_blend.Get(), blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthRead.Get(), 0);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        UINT gasOffset = m_gasCanCount;
+        m_context->IASetVertexBuffers(0, 1, m_gasVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_gasCloudCount, gasOffset);
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+        upload(0.0f);
+    }
+    if (m_fireGlowCount > 0) {
+        frame.sky = 3.0f;
+        frame.sunPad = 0.52f;
+        D3D11_MAPPED_SUBRESOURCE fireMapped{};
+        if (SUCCEEDED(m_context->Map(m_frameCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &fireMapped))) {
+            std::memcpy(fireMapped.pData, &frame, sizeof(frame));
+            m_context->Unmap(m_frameCB.Get(), 0);
+        }
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->OMSetBlendState(m_blend.Get(), blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthRead.Get(), 0);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        UINT fireOffset = m_gasCanCount + m_gasCloudCount;
+        m_context->IASetVertexBuffers(0, 1, m_gasVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_fireGlowCount, fireOffset);
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+        upload(0.0f);
+    }
+
+    if (m_screen == GameScreen::Playing) {
+        writeHud();
+        upload(2.0f);
+    } else {
+        m_hudCount = 0;
+    }
+    drawUiText();
     m_context->OMSetDepthStencilState(m_depthOff.Get(), 0);
+    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_context->IASetVertexBuffers(0, 1, m_hudVB.GetAddressOf(), &stride, &offset);
     m_context->Draw(m_hudCount, 0);
 
-    const HRESULT hr = m_swap->Present(1, 0);
+    if (m_loadoutOpen) {
+        writeWeapons();
+        if (m_weaponCount > 0) {
+            m_context->ClearDepthStencilView(m_depthView.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+            upload(0.0f);
+            m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+            m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_context->IASetVertexBuffers(0, 1, m_weaponVB.GetAddressOf(), &stride, &offset);
+            m_context->Draw(m_weaponCount, 0);
+        }
+    }
+
+    const HRESULT hr = m_swap->Present(0, 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         PostQuitMessage(0);
     }
@@ -2830,9 +6845,17 @@ void GameWindow::render() {
     LARGE_INTEGER paceNow{};
     QueryPerformanceCounter(&paceNow);
     if (paceLast != 0 && m_qpcFreq != 0) {
-        const float spent = static_cast<float>(paceNow.QuadPart - paceLast) / static_cast<float>(m_qpcFreq);
-        if (spent < 0.016f) {
-            Sleep(static_cast<DWORD>((0.016f - spent) * 1000.0f));
+        const float target = 1.0f / 120.0f;
+        float spent = static_cast<float>(paceNow.QuadPart - paceLast) / static_cast<float>(m_qpcFreq);
+        if (spent < target) {
+            const float remain = target - spent;
+            if (remain > 0.002f) {
+                Sleep(static_cast<DWORD>((remain - 0.001f) * 1000.0f));
+            }
+            do {
+                QueryPerformanceCounter(&paceNow);
+                spent = static_cast<float>(paceNow.QuadPart - paceLast) / static_cast<float>(m_qpcFreq);
+            } while (spent < target);
         }
     }
     QueryPerformanceCounter(&paceNow);
@@ -2871,7 +6894,9 @@ void GameWindow::setFullscreen(bool fullscreen) {
             SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
     }
     m_fullscreen = fullscreen;
-    CheckMenuItem(GetMenu(m_hwnd), kFullscreenCommand, MF_BYCOMMAND | (m_fullscreen ? MF_CHECKED : MF_UNCHECKED));
+    if (HMENU bar = GetMenu(m_hwnd)) {
+        CheckMenuItem(bar, kFullscreenCommand, MF_BYCOMMAND | (m_fullscreen ? MF_CHECKED : MF_UNCHECKED));
+    }
     if (m_mouseLocked) {
         setMouseLock(true);
     }
@@ -2884,7 +6909,7 @@ void GameWindow::applyClientSize(int width, int height) {
     RECT bounds{0, 0, width, height};
     const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(m_hwnd, GWL_STYLE));
     const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE));
-    AdjustWindowRectEx(&bounds, style, TRUE, exStyle);
+    AdjustWindowRectEx(&bounds, style, GetMenu(m_hwnd) != nullptr, exStyle);
 
     RECT window{};
     GetWindowRect(m_hwnd, &window);
@@ -2902,6 +6927,19 @@ void GameWindow::applyClientSize(int width, int height) {
 }
 
 void GameWindow::syncSizeMenu() {
+    int best = kDefaultSizeIndex;
+    int bestErr = 0x7fffffff;
+    for (int i = 0; i < kStandardSizeCount; ++i) {
+        const int dw = kStandardSizes[i].width - m_clientW;
+        const int dh = kStandardSizes[i].height - m_clientH;
+        const int err = (dw < 0 ? -dw : dw) + (dh < 0 ? -dh : dh);
+        if (err < bestErr) {
+            bestErr = err;
+            best = i;
+        }
+    }
+    m_sizeIndex = best;
+
     HMENU bar = GetMenu(m_hwnd);
     if (!bar) {
         return;
@@ -2914,12 +6952,7 @@ void GameWindow::syncSizeMenu() {
     if (!sizes) {
         return;
     }
-
-    m_sizeIndex = -1;
     for (int i = 0; i < kStandardSizeCount; ++i) {
-        if (kStandardSizes[i].width == m_clientW && kStandardSizes[i].height == m_clientH) {
-            m_sizeIndex = i;
-        }
         CheckMenuItem(
             sizes,
             kSizeMenuBase + static_cast<UINT>(i),
@@ -2932,6 +6965,7 @@ void GameWindow::openMemoryView() {
         ShowWindow(m_memoryHwnd, SW_SHOW);
         SetForegroundWindow(m_memoryHwnd);
         refreshMemoryView();
+        syncMenuCursor();
         return;
     }
 
@@ -2954,6 +6988,7 @@ void GameWindow::openMemoryView() {
         ShowWindow(m_memoryHwnd, SW_SHOW);
         UpdateWindow(m_memoryHwnd);
     }
+    syncMenuCursor();
 }
 
 void GameWindow::refreshMemoryView() {
@@ -3084,12 +7119,28 @@ void GameWindow::loadSettings() {
             m_volFirearms = value;
         } else if (sscanf_s(line, "walking=%d", &value) == 1) {
             m_volWalking = value;
+        } else if (sscanf_s(line, "aimscoped=%d", &value) == 1) {
+            m_aimScoped = value;
+        } else if (sscanf_s(line, "aimregular=%d", &value) == 1) {
+            m_aimRegular = value;
+        } else if (sscanf_s(line, "crossr=%d", &value) == 1) {
+            m_crossR = static_cast<float>(value) / 255.0f;
+        } else if (sscanf_s(line, "crossg=%d", &value) == 1) {
+            m_crossG = static_cast<float>(value) / 255.0f;
+        } else if (sscanf_s(line, "crossb=%d", &value) == 1) {
+            m_crossB = static_cast<float>(value) / 255.0f;
         } else if (sscanf_s(line, "port=%d", &value) == 1) {
             m_netPort = value;
         } else if (strncmp(line, "host=", 5) == 0) {
             strncpy_s(m_netHost, line + 5, _TRUNCATE);
             char* end = m_netHost + strlen(m_netHost);
             while (end > m_netHost && (end[-1] == '\n' || end[-1] == '\r')) {
+                *--end = '\0';
+            }
+        } else if (strncmp(line, "name=", 5) == 0) {
+            strncpy_s(m_playerName, line + 5, _TRUNCATE);
+            char* end = m_playerName + strlen(m_playerName);
+            while (end > m_playerName && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) {
                 *--end = '\0';
             }
         }
@@ -3125,11 +7176,40 @@ void GameWindow::loadSettings() {
     if (m_volWalking > 100) {
         m_volWalking = 100;
     }
+    if (m_aimScoped < 1) {
+        m_aimScoped = 1;
+    }
+    if (m_aimScoped > 100) {
+        m_aimScoped = 100;
+    }
+    if (m_aimRegular < 1) {
+        m_aimRegular = 1;
+    }
+    if (m_aimRegular > 100) {
+        m_aimRegular = 100;
+    }
     if (m_netPort < 1 || m_netPort > 65535) {
         m_netPort = 27015;
     }
     if (m_netHost[0] == '\0') {
         strncpy_s(m_netHost, "127.0.0.1", _TRUNCATE);
+    }
+    {
+        char clean[24] = {};
+        int n = 0;
+        for (int i = 0; m_playerName[i] != '\0' && n < 16; ++i) {
+            const char ch = m_playerName[i];
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+                clean[n++] = ch;
+            } else if (ch == ' ' || ch == '_') {
+                clean[n++] = '_';
+            }
+        }
+        if (n == 0) {
+            strncpy_s(m_playerName, "Player", _TRUNCATE);
+        } else {
+            strncpy_s(m_playerName, clean, _TRUNCATE);
+        }
     }
     m_clientW = width;
     m_clientH = height;
@@ -3150,8 +7230,14 @@ bool GameWindow::settingsDifferFromFile() const {
     int general = -1;
     int firearms = -1;
     int walking = -1;
+    int aimScoped = -1;
+    int aimRegular = -1;
+    int crossR = -1;
+    int crossG = -1;
+    int crossB = -1;
     int port = -1;
     char host[64] = {};
+    char name[24] = {};
     char line[128];
     while (fgets(line, sizeof(line), file)) {
         int value = 0;
@@ -3167,12 +7253,28 @@ bool GameWindow::settingsDifferFromFile() const {
             firearms = value;
         } else if (sscanf_s(line, "walking=%d", &value) == 1) {
             walking = value;
+        } else if (sscanf_s(line, "aimscoped=%d", &value) == 1) {
+            aimScoped = value;
+        } else if (sscanf_s(line, "aimregular=%d", &value) == 1) {
+            aimRegular = value;
+        } else if (sscanf_s(line, "crossr=%d", &value) == 1) {
+            crossR = value;
+        } else if (sscanf_s(line, "crossg=%d", &value) == 1) {
+            crossG = value;
+        } else if (sscanf_s(line, "crossb=%d", &value) == 1) {
+            crossB = value;
         } else if (sscanf_s(line, "port=%d", &value) == 1) {
             port = value;
         } else if (strncmp(line, "host=", 5) == 0) {
             strncpy_s(host, line + 5, _TRUNCATE);
             char* end = host + strlen(host);
             while (end > host && (end[-1] == '\n' || end[-1] == '\r')) {
+                *--end = '\0';
+            }
+        } else if (strncmp(line, "name=", 5) == 0) {
+            strncpy_s(name, line + 5, _TRUNCATE);
+            char* end = name + strlen(name);
+            while (end > name && (end[-1] == '\n' || end[-1] == '\r')) {
                 *--end = '\0';
             }
         }
@@ -3182,7 +7284,11 @@ bool GameWindow::settingsDifferFromFile() const {
     const int saveH = m_fullscreen ? m_windowedH : m_clientH;
     return width != saveW || height != saveH || fullscreen != (m_fullscreen ? 1 : 0) ||
            general != m_volGeneral || firearms != m_volFirearms || walking != m_volWalking ||
-           port != m_netPort || strcmp(host, m_netHost) != 0;
+           aimScoped != m_aimScoped || aimRegular != m_aimRegular ||
+           crossR != static_cast<int>(m_crossR * 255.0f + 0.5f) ||
+           crossG != static_cast<int>(m_crossG * 255.0f + 0.5f) ||
+           crossB != static_cast<int>(m_crossB * 255.0f + 0.5f) ||
+           port != m_netPort || strcmp(host, m_netHost) != 0 || strcmp(name, m_playerName) != 0;
 }
 
 void GameWindow::saveSettings() {
@@ -3201,9 +7307,11 @@ void GameWindow::saveSettings() {
     const int saveH = m_fullscreen ? m_windowedH : m_clientH;
     fprintf(
         file,
-        "width=%d\nheight=%d\nfullscreen=%d\ngeneral=%d\nfirearms=%d\nwalking=%d\nport=%d\nhost=%s\n",
+        "width=%d\nheight=%d\nfullscreen=%d\ngeneral=%d\nfirearms=%d\nwalking=%d\naimscoped=%d\naimregular=%d\ncrossr=%d\ncrossg=%d\ncrossb=%d\nport=%d\nhost=%s\nname=%s\n",
         saveW, saveH, m_fullscreen ? 1 : 0, m_volGeneral, m_volFirearms, m_volWalking,
-        m_netPort, m_netHost);
+        m_aimScoped, m_aimRegular,
+        static_cast<int>(m_crossR * 255.0f + 0.5f), static_cast<int>(m_crossG * 255.0f + 0.5f), static_cast<int>(m_crossB * 255.0f + 0.5f),
+        m_netPort, m_netHost, m_playerName);
     fclose(file);
     MessageBoxW(m_hwnd, L"Settings saved.", L"Settings", MB_OK);
 }
@@ -3264,15 +7372,24 @@ void GameWindow::requestFirewallAccess() {
 }
 
 void GameWindow::dropRemotes() {
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kMaxRemotes; ++i) {
         m_remoteLive[i] = false;
+        m_remotePose[i] = false;
         m_remoteId[i] = 0;
+        m_remoteTeam[i] = -1;
+        if (m_remoteAutoLive[i]) {
+            wchar_t alias[16] = {};
+            swprintf_s(alias, L"rauto%d", i);
+            stopSound(alias);
+            m_remoteAutoLive[i] = false;
+            m_remoteAutoTime[i] = 0.0f;
+        }
     }
 }
 
 int GameWindow::remoteSlot(int id) {
     int freeSlot = -1;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kMaxRemotes; ++i) {
         if (m_remoteLive[i] && m_remoteId[i] == id) {
             return i;
         }
@@ -3285,7 +7402,7 @@ int GameWindow::remoteSlot(int id) {
 
 void GameWindow::stopNetwork() {
     closePortForward();
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kMaxPeers; ++i) {
         if (m_sockets[i] != INVALID_SOCKET) {
             closesocket(m_sockets[i]);
             m_sockets[i] = INVALID_SOCKET;
@@ -3839,6 +7956,12 @@ void GameWindow::hostGame() {
     }
     setNonBlocking(m_listenSocket);
     m_hosting = true;
+    m_team = kTeamBlue;
+    m_winTeam = -1;
+    m_roundLocked = false;
+    unsigned seed = 1;
+    rand_s(&seed);
+    beginRound(seed);
     openPortForward();
 }
 
@@ -3889,6 +8012,7 @@ void GameWindow::joinGame() {
     char hello[64];
     sprintf_s(hello, "H %d\n", m_playerId);
     send(sock, hello, static_cast<int>(strlen(hello)), 0);
+    sendName();
 }
 
 void GameWindow::sendNetLine(const char* line) {
@@ -3896,22 +8020,28 @@ void GameWindow::sendNetLine(const char* line) {
         return;
     }
     const int length = static_cast<int>(strlen(line));
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kMaxPeers; ++i) {
         if (m_sockets[i] != INVALID_SOCKET) {
             send(m_sockets[i], line, length, 0);
         }
     }
 }
 
-void GameWindow::sendShot(float x, float y, float z, float vx, float vy, float vz) {
+void GameWindow::sendShot(float x, float y, float z, float vx, float vy, float vz, float volume, bool automatic) {
     char line[128];
-    sprintf_s(line, "F %d %.3f %.3f %.3f %.3f %.3f %.3f\n", m_playerId, x, y, z, vx, vy, vz);
+    sprintf_s(line, "F %d %.3f %.3f %.3f %.3f %.3f %.3f %.2f %d\n", m_playerId, x, y, z, vx, vy, vz, volume, automatic ? 1 : 0);
+    sendNetLine(line);
+}
+
+void GameWindow::sendName() {
+    char line[64];
+    sprintf_s(line, "N %d %s\n", m_playerId, m_playerName);
     sendNetLine(line);
 }
 
 void GameWindow::sendDamage(int victimId, float amount, int part, float x, float y, float z) {
     char line[96];
-    sprintf_s(line, "D %d %.1f %d %.3f %.3f %.3f\n", victimId, amount, part, x, y, z);
+    sprintf_s(line, "D %d %.1f %d %.3f %.3f %.3f %d\n", victimId, amount, part, x, y, z, m_playerId);
     sendNetLine(line);
 }
 
@@ -3919,12 +8049,135 @@ void GameWindow::sendLocalState() {
     char line[128];
     sprintf_s(line, "P %d %.3f %.3f %.3f %.3f %.1f\n", m_playerId, m_playerX, m_playerY, m_playerZ, m_yaw, m_health);
     sendNetLine(line);
+    sendName();
+    sendKills();
+    sendReviveState();
+    if (m_hosting) {
+        char line[48];
+        sprintf_s(line, "Y %.2f\n", m_matchLeft);
+        sendNetLine(line);
+        sprintf_s(line, "C %.2f\n", m_countdown);
+        sendNetLine(line);
+        sprintf_s(line, "R %d\n", m_weather);
+        sendNetLine(line);
+    }
+}
+
+void GameWindow::sendKills() {
+    char line[48];
+    sprintf_s(line, "K %d %d\n", m_playerId, m_kills);
+    sendNetLine(line);
+}
+
+void GameWindow::sendWorldSound(int kind, float x, float y, float z, float gain) {
+    char line[128];
+    sprintf_s(line, "A %d %d %.3f %.3f %.3f %.2f\n", m_playerId, kind, x, y, z, gain);
+    sendNetLine(line);
+}
+
+void GameWindow::playWorldSound(int id, int kind, float x, float y, float z, float gain) {
+    if (id == m_playerId) {
+        return;
+    }
+    const int remote = remoteSlot(id);
+    wchar_t alias[16] = {};
+    if (kind == 0 && remote >= 0) {
+        swprintf_s(alias, L"rwalk%d", remote);
+        playSoundFile(L"walking-sound.mp3", alias, true, 2, x, y, z, false, gain);
+        m_remoteWalkLive[remote] = true;
+        return;
+    }
+    if (kind == 1 && remote >= 0) {
+        swprintf_s(alias, L"rwalk%d", remote);
+        stopSound(alias);
+        m_remoteWalkLive[remote] = false;
+        return;
+    }
+    if (kind == 10) {
+        playSoundFile(L"airstrike_jet.mp3", L"firejet", false, 0, x, y, z, false, gain);
+        m_fireJetLive = true;
+        m_fireJetTime = 0.0f;
+        m_fireJetX = x;
+        m_fireJetY = y;
+        m_fireJetZ = z;
+        return;
+    }
+    if (kind == 9) {
+        playSoundFile(L"airstrike_jet.mp3", L"gasjet", false, 0, x, y, z, false, gain);
+        m_gasJetLive = true;
+        m_gasJetTime = 0.0f;
+        m_gasJetX = x;
+        m_gasJetY = y;
+        m_gasJetZ = z;
+        return;
+    }
+    if (kind == 2) {
+        playSoundFile(L"airstrike_jet.mp3", L"jet", false, 0, x, y, z, false, gain);
+        m_jetLive = true;
+        m_jetTime = 0.0f;
+        m_jetX = x;
+        m_jetY = y;
+        m_jetZ = z;
+        return;
+    }
+    if (kind == 3) {
+        swprintf_s(alias, L"boom%d", std::abs(static_cast<int>(x * 3.0f + z * 5.0f)) % 6);
+        playSoundFile(L"granade_entity_explosion.mp3", alias, false, 0, x, y, z, true, gain);
+        return;
+    }
+    if (kind == 4) {
+        playSoundFile(L"grenade landing.mp3", L"land", false, 0, x, y, z, true, gain);
+        return;
+    }
+    if (kind == 5) {
+        playSoundFile(L"death_sound.mp3", L"death", false, 0, x, y, z, true, gain);
+        return;
+    }
+    if (kind == 6 && remote >= 0) {
+        swprintf_s(alias, L"rdig%d", remote);
+        playSoundFile(L"dirt_digging.mp3", alias, true, 0, x, y, z, false, gain);
+        m_remoteDigLive[remote] = true;
+        return;
+    }
+    if (kind == 7 && remote >= 0) {
+        swprintf_s(alias, L"rdig%d", remote);
+        stopSound(alias);
+        m_remoteDigLive[remote] = false;
+        return;
+    }
+    if (kind == 8) {
+        playSoundFile(L"minecraft_hit_soundmp3converter_WmKv8sp.mp3", L"hit", false, 1, x, y, z, true, gain);
+    }
+}
+
+void GameWindow::updateRemoteSounds() {
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        wchar_t alias[16] = {};
+        if (m_remoteWalkLive[i]) {
+            swprintf_s(alias, L"rwalk%d", i);
+            if (!m_remoteLive[i] || m_remoteHealth[i] <= 0.0f) {
+                stopSound(alias);
+                m_remoteWalkLive[i] = false;
+            } else {
+                setSoundVolume(alias, 2, m_remoteX[i], m_remoteY[i], m_remoteZ[i], false);
+            }
+        }
+        if (m_remoteDigLive[i]) {
+            swprintf_s(alias, L"rdig%d", i);
+            if (!m_remoteLive[i]) {
+                stopSound(alias);
+                m_remoteDigLive[i] = false;
+            } else {
+                setSoundVolume(alias, 0, m_remoteX[i], m_remoteY[i], m_remoteZ[i], false);
+            }
+        }
+    }
 }
 
 void GameWindow::sendWorldEvent(int type, float x, float y, float z) {
     char line[128];
     sprintf_s(line, "E %d %d %.3f %.3f %.3f\n", m_playerId, type, x, y, z);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kMaxPeers; ++i) {
         if (m_sockets[i] != INVALID_SOCKET) {
             send(m_sockets[i], line, static_cast<int>(strlen(line)), 0);
         }
@@ -3934,7 +8187,7 @@ void GameWindow::sendWorldEvent(int type, float x, float y, float z) {
 void GameWindow::sendBlock(float x, float y, float z, float yaw) {
     char line[128];
     sprintf_s(line, "B %d %.3f %.3f %.3f %.3f\n", m_playerId, x, y, z, yaw);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kMaxPeers; ++i) {
         if (m_sockets[i] != INVALID_SOCKET) {
             send(m_sockets[i], line, static_cast<int>(strlen(line)), 0);
         }
@@ -3990,12 +8243,248 @@ void GameWindow::handleNetLine(int slot, const char* line) {
     int id = 0;
     int type = 0;
     float x = 0, y = 0, z = 0, yaw = 0, health = 0;
+    int team = 0;
+    int blueScore = 0;
+    int redScore = 0;
+    unsigned seed = 0;
+    if (sscanf_s(line, "T %d %d", &id, &team) == 2 && (team == kTeamBlue || team == kTeamRed)) {
+        if (id == m_playerId) {
+            if (m_team != team) {
+                m_team = team;
+                respawnPlayer();
+            }
+        } else {
+            const int remote = remoteSlot(id);
+            if (remote >= 0) {
+                m_remoteId[remote] = id;
+                m_remoteTeam[remote] = team;
+                m_remoteLive[remote] = true;
+            }
+        }
+        if (m_hosting) {
+            char relay[128];
+            sprintf_s(relay, "%s\n", line);
+            for (int i = 0; i < kMaxPeers; ++i) {
+                if (i != slot && m_sockets[i] != INVALID_SOCKET) {
+                    send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
+                }
+            }
+        }
+        return;
+    }
+    if (sscanf_s(line, "S %d %d", &blueScore, &redScore) == 2) {
+        if (!m_hosting) {
+            m_blueScore = blueScore;
+            m_redScore = redScore;
+        }
+        return;
+    }
+    if (sscanf_s(line, "M %u", &seed) == 1) {
+        if (!m_hosting && seed != 0 && seed != m_worldSeed) {
+            m_winTeam = -1;
+            beginRound(seed);
+        }
+        return;
+    }
+    int weather = 0;
+    if (sscanf_s(line, "R %d", &weather) == 1) {
+        applyWeather(weather);
+        return;
+    }
+    if (sscanf_s(line, "W %d", &team) == 1) {
+        if (!m_hosting) {
+            m_winTeam = team;
+            m_winTimer = kWinScreenSeconds;
+            m_roundLocked = true;
+            m_countdown = 0.0f;
+            m_goTime = 0.0f;
+        }
+        return;
+    }
+    float matchLeft = 0.0f;
+    if (sscanf_s(line, "Y %f", &matchLeft) == 1) {
+        if (!m_hosting) {
+            m_matchLeft = matchLeft;
+        }
+        return;
+    }
+    float countdown = 0.0f;
+    if (sscanf_s(line, "C %f", &countdown) == 1) {
+        if (!m_hosting) {
+            if (m_countdown > 0.0f && countdown <= 0.0f && m_goTime <= 0.0f) {
+                m_goTime = 0.75f;
+            }
+            m_countdown = countdown;
+        }
+        return;
+    }
+    int reviveFlag = 0;
+    if (sscanf_s(line, "V %d %d", &id, &reviveFlag) == 2 && id != m_playerId) {
+        const int remote = remoteSlot(id);
+        if (remote >= 0) {
+            m_remoteId[remote] = id;
+            m_remoteRevivable[remote] = reviveFlag != 0;
+            m_remoteLive[remote] = true;
+        }
+        if (m_hosting) {
+            char relay[64];
+            sprintf_s(relay, "%s\n", line);
+            for (int i = 0; i < kMaxPeers; ++i) {
+                if (i != slot && m_sockets[i] != INVALID_SOCKET) {
+                    send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
+                }
+            }
+        }
+        return;
+    }
+    int reviveTarget = 0;
+    if (sscanf_s(line, "Z %d %d", &id, &reviveTarget) == 2) {
+        if (reviveTarget == m_playerId && m_dead && m_canRevive && idIsTeammate(id)) {
+            reviveLocal();
+        }
+        if (m_hosting) {
+            char relay[64];
+            sprintf_s(relay, "%s\n", line);
+            for (int i = 0; i < kMaxPeers; ++i) {
+                if (i != slot && m_sockets[i] != INVALID_SOCKET) {
+                    send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
+                }
+            }
+        }
+        return;
+    }
+    int kills = 0;
+    if (sscanf_s(line, "K %d %d", &id, &kills) == 2) {
+        if (id != m_playerId) {
+            const int remote = remoteSlot(id);
+            if (remote >= 0) {
+                m_remoteId[remote] = id;
+                m_remoteKills[remote] = kills < 0 ? 0 : kills;
+                m_remoteLive[remote] = true;
+            }
+            if (m_hosting) {
+                char relay[64];
+                sprintf_s(relay, "%s\n", line);
+                for (int i = 0; i < kMaxPeers; ++i) {
+                    if (i != slot && m_sockets[i] != INVALID_SOCKET) {
+                        send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (sscanf_s(line, "K %d", &id) == 1) {
+        if (m_hosting && !m_roundLocked) {
+            int killerTeam = -1;
+            if (id == m_playerId) {
+                killerTeam = m_team;
+            } else {
+                const int remote = remoteSlot(id);
+                if (remote >= 0 && m_remoteLive[remote]) {
+                    killerTeam = m_remoteTeam[remote];
+                }
+            }
+            if (killerTeam == kTeamRed) {
+                m_redScore += kKillPoints;
+            } else if (killerTeam == kTeamBlue) {
+                m_blueScore += kKillPoints;
+            }
+            sendScores();
+        }
+        return;
+    }
+    int killerId = 0;
+    int victimId = 0;
+    int weapon = 0;
+    if (sscanf_s(line, "Q %d %d %d", &killerId, &victimId, &weapon) == 3) {
+        if (killerId != m_playerId) {
+            pushKillFeed(killerId, victimId, weapon);
+        }
+        if (m_hosting) {
+            char relay[64];
+            sprintf_s(relay, "Q %d %d %d\n", killerId, victimId, weapon);
+            for (int i = 0; i < kMaxPeers; ++i) {
+                if (i != slot && m_sockets[i] != INVALID_SOCKET) {
+                    send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
+                }
+            }
+        }
+        return;
+    }
+    int soundKind = 0;
+    float soundGain = 1.0f;
+    if (sscanf_s(line, "A %d %d %f %f %f %f", &id, &soundKind, &x, &y, &z, &soundGain) == 6) {
+        playWorldSound(id, soundKind, x, y, z, soundGain);
+        if (m_hosting) {
+            char relay[128];
+            sprintf_s(relay, "%s\n", line);
+            for (int i = 0; i < kMaxPeers; ++i) {
+                if (i != slot && m_sockets[i] != INVALID_SOCKET) {
+                    send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
+                }
+            }
+        }
+        return;
+    }
     if (sscanf_s(line, "H %d", &id) == 1) {
         m_peerId[slot] = id;
         const int remote = remoteSlot(id);
         if (remote >= 0 && id != m_playerId) {
+            if (m_remoteId[remote] != id) {
+                m_remoteTeam[remote] = -1;
+            }
             m_remoteId[remote] = id;
             m_remoteLive[remote] = true;
+            if (m_hosting && m_remoteTeam[remote] < 0) {
+                const int assigned = chooseTeam();
+                if (assigned < 0) {
+                    closesocket(m_sockets[slot]);
+                    m_sockets[slot] = INVALID_SOCKET;
+                    m_remoteLive[remote] = false;
+                    m_remotePose[remote] = false;
+                    m_peerId[slot] = 0;
+                    return;
+                }
+                m_remoteTeam[remote] = assigned;
+                char teamLine[64];
+                sprintf_s(teamLine, "T %d %d\n", id, assigned);
+                sendNetLine(teamLine);
+            }
+        }
+        sendName();
+        return;
+    }
+    char remoteName[24] = {};
+    if (line[0] == 'X' && line[1] == ' ') {
+        const int kickId = atoi(line + 2);
+        const char* reason = strchr(line + 2, ' ');
+        reason = reason ? reason + 1 : "";
+        if (kickId == m_playerId) {
+            strncpy_s(m_kickReason, reason[0] ? reason : "none", _TRUNCATE);
+            leaveToMenu();
+            return;
+        }
+        if (m_hosting) {
+            kickPlayer(kickId, reason);
+        }
+        return;
+    }
+    if (sscanf_s(line, "N %d %23s", &id, remoteName, static_cast<unsigned>(sizeof(remoteName))) == 2 && id != m_playerId) {
+        const int remote = remoteSlot(id);
+        if (remote >= 0) {
+            strncpy_s(m_remoteName[remote], remoteName, _TRUNCATE);
+            m_remoteId[remote] = id;
+            m_remoteLive[remote] = true;
+        }
+        if (m_hosting) {
+            char relay[128];
+            sprintf_s(relay, "%s\n", line);
+            for (int i = 0; i < kMaxPeers; ++i) {
+                if (i != slot && m_sockets[i] != INVALID_SOCKET) {
+                    send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
+                }
+            }
         }
         return;
     }
@@ -4005,19 +8494,46 @@ void GameWindow::handleNetLine(int slot, const char* line) {
         }
         const int remote = remoteSlot(id);
         if (remote >= 0) {
+            const bool fresh = !m_remoteLive[remote] || !m_remotePose[remote] || m_remoteId[remote] != id;
+            if (m_remoteId[remote] != id) {
+                m_remoteTeam[remote] = -1;
+            }
             m_remoteId[remote] = id;
-            m_remoteX[remote] = x;
-            m_remoteY[remote] = y;
-            m_remoteZ[remote] = z;
-            m_remoteYaw[remote] = yaw;
+            const float dx = x - m_remoteX[remote];
+            const float dy = y - m_remoteY[remote];
+            const float dz = z - m_remoteZ[remote];
+            const bool jumped = dx * dx + dz * dz > 16.0f || std::fabs(dy) > 2.4f;
+            m_remoteTargetX[remote] = x;
+            m_remoteTargetY[remote] = y;
+            m_remoteTargetZ[remote] = z;
+            m_remoteTargetYaw[remote] = yaw;
+            if (fresh || jumped) {
+                m_remoteX[remote] = x;
+                m_remoteY[remote] = y;
+                m_remoteZ[remote] = z;
+                m_remoteYaw[remote] = yaw;
+            }
             m_remoteHealth[remote] = health;
+            if (health > 0.0f) {
+                m_remoteRevivable[remote] = false;
+            }
             m_remoteLive[remote] = true;
+            m_remotePose[remote] = true;
+            if (m_hosting && m_remoteTeam[remote] < 0) {
+                const int assigned = chooseTeam();
+                if (assigned >= 0) {
+                    m_remoteTeam[remote] = assigned;
+                    char teamLine[64];
+                    sprintf_s(teamLine, "T %d %d\n", id, assigned);
+                    sendNetLine(teamLine);
+                }
+            }
         }
         m_peerId[slot] = id;
         if (m_hosting) {
             char relay[128];
             sprintf_s(relay, "%s\n", line);
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < kMaxPeers; ++i) {
                 if (i != slot && m_sockets[i] != INVALID_SOCKET) {
                     send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
                 }
@@ -4029,11 +8545,12 @@ void GameWindow::handleNetLine(int slot, const char* line) {
         const int remote = remoteSlot(id);
         if (remote >= 0 && m_remoteLive[remote] && m_remoteId[remote] == id) {
             m_remoteLive[remote] = false;
+            m_remotePose[remote] = false;
         }
         if (m_hosting) {
             char relay[128];
             sprintf_s(relay, "%s\n", line);
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < kMaxPeers; ++i) {
                 if (i != slot && m_sockets[i] != INVALID_SOCKET) {
                     send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
                 }
@@ -4058,7 +8575,7 @@ void GameWindow::handleNetLine(int slot, const char* line) {
         if (m_hosting) {
             char relay[128];
             sprintf_s(relay, "%s\n", line);
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < kMaxPeers; ++i) {
                 if (i != slot && m_sockets[i] != INVALID_SOCKET) {
                     send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
                 }
@@ -4075,14 +8592,26 @@ void GameWindow::handleNetLine(int slot, const char* line) {
             const float dy = (m_playerY + 0.5f) - y;
             const float dz = m_playerZ - z;
             const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (dist < 4.0f) {
+            if (dist < 4.0f && !idIsTeammate(id)) {
                 hurtPlayer(55.0f * (1.0f - dist / 4.0f));
             }
+        }
+        if (type == 2) {
+            detonateMortar(x, y, z, false, id);
+        }
+        if (type == 3) {
+            startMortarStrike(x, y, z, false);
+        }
+        if (type == 4) {
+            startGasStrike(x, y, z, false, id);
+        }
+        if (type == 5) {
+            startFireStrike(x, y, z, false, id);
         }
         if (m_hosting) {
             char relay[128];
             sprintf_s(relay, "%s\n", line);
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < kMaxPeers; ++i) {
                 if (i != slot && m_sockets[i] != INVALID_SOCKET) {
                     send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
                 }
@@ -4091,12 +8620,44 @@ void GameWindow::handleNetLine(int slot, const char* line) {
         return;
     }
     float vx = 0, vy = 0, vz = 0;
-    if (sscanf_s(line, "F %d %f %f %f %f %f %f", &id, &x, &y, &z, &vx, &vy, &vz) == 7 && id != m_playerId) {
+    float shotVolume = 1.0f;
+    int autoFlag = 0;
+    const int shotFields = sscanf_s(line, "F %d %f %f %f %f %f %f %f %d", &id, &x, &y, &z, &vx, &vy, &vz, &shotVolume, &autoFlag);
+    if ((shotFields == 7 || shotFields == 8 || shotFields == 9) && id != m_playerId) {
+        if (shotFields == 7) {
+            shotVolume = 1.0f;
+        }
+        noteCombat();
         spawnShot(id, x, y, z, vx, vy, vz);
+        {
+            const int remote = remoteSlot(id);
+            if (remote >= 0) {
+                m_remoteShootAnim[remote] = 0.28f;
+            }
+        }
+        if (shotFields == 9 && autoFlag != 0) {
+            const int remote = remoteSlot(id);
+            if (remote >= 0) {
+                wchar_t alias[16] = {};
+                swprintf_s(alias, L"rauto%d", remote);
+                if (!m_remoteAutoLive[remote]) {
+                    playSoundFile(L"automatic_gun.mp3", alias, true, 1, x, y, z, true, shotVolume);
+                    m_remoteAutoLive[remote] = true;
+                } else {
+                    setSoundVolume(alias, 1, x, y, z, true, shotVolume);
+                }
+                m_remoteAutoTime[remote] = 0.22f;
+            }
+        } else {
+            wchar_t alias[16] = {};
+            swprintf_s(alias, L"rshot%d", m_remoteShotSound);
+            m_remoteShotSound = (m_remoteShotSound + 1) % 4;
+            playSoundFile(L"pistol-shot.mp3", alias, false, 1, x, y, z, true, shotVolume);
+        }
         if (m_hosting) {
             char relay[128];
             sprintf_s(relay, "%s\n", line);
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < kMaxPeers; ++i) {
                 if (i != slot && m_sockets[i] != INVALID_SOCKET) {
                     send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
                 }
@@ -4106,18 +8667,24 @@ void GameWindow::handleNetLine(int slot, const char* line) {
     }
     float amount = 0.0f;
     int part = 0;
-    if (sscanf_s(line, "D %d %f %d %f %f %f", &id, &amount, &part, &x, &y, &z) == 6) {
-        spawnBlood(x, y, z);
-        if (id == m_playerId) {
-            hurtPlayer(amount);
-            if (part == 2) {
-                m_legSlow = 5.0f;
+    int shooter = 0;
+    const int damageFields = sscanf_s(line, "D %d %f %d %f %f %f %d", &id, &amount, &part, &x, &y, &z, &shooter);
+    if (damageFields == 6 || damageFields == 7) {
+        const bool blockedTeamHit = damageFields == 7 && part != 3 && id == m_playerId && idIsTeammate(shooter);
+        if (!blockedTeamHit) {
+            spawnBlood(x, y, z);
+            if (id == m_playerId) {
+                m_lastHitHead = part == 1 && amount >= m_health;
+                hurtPlayer(amount);
+                if (part == 2) {
+                    m_legSlow = 5.0f;
+                }
             }
         }
         if (m_hosting) {
             char relay[128];
             sprintf_s(relay, "%s\n", line);
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < kMaxPeers; ++i) {
                 if (i != slot && m_sockets[i] != INVALID_SOCKET) {
                     send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
                 }
@@ -4131,7 +8698,7 @@ void GameWindow::updateNetwork() {
         SOCKET incoming = accept(m_listenSocket, nullptr, nullptr);
         if (incoming != INVALID_SOCKET) {
             int slot = -1;
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < kMaxPeers; ++i) {
                 if (m_sockets[i] == INVALID_SOCKET) {
                     slot = i;
                     break;
@@ -4147,14 +8714,36 @@ void GameWindow::updateNetwork() {
                 char hello[64];
                 sprintf_s(hello, "H %d\n", m_playerId);
                 send(incoming, hello, static_cast<int>(strlen(hello)), 0);
+                char nameLine[64];
+                sprintf_s(nameLine, "N %d %s\n", m_playerId, m_playerName);
+                send(incoming, nameLine, static_cast<int>(strlen(nameLine)), 0);
                 sendPlacedBlocks(incoming);
+                char teamLine[64];
+                sprintf_s(teamLine, "T %d %d\n", m_playerId, m_team);
+                send(incoming, teamLine, static_cast<int>(strlen(teamLine)), 0);
+                char mapLine[64];
+                sprintf_s(mapLine, "M %u\n", m_worldSeed);
+                send(incoming, mapLine, static_cast<int>(strlen(mapLine)), 0);
+                char weatherLine[32];
+                sprintf_s(weatherLine, "R %d\n", m_weather);
+                send(incoming, weatherLine, static_cast<int>(strlen(weatherLine)), 0);
+                char scoreLine[64];
+                sprintf_s(scoreLine, "S %d %d\n", m_blueScore, m_redScore);
+                send(incoming, scoreLine, static_cast<int>(strlen(scoreLine)), 0);
+                for (int remote = 0; remote < kMaxRemotes; ++remote) {
+                    if (!m_remoteLive[remote] || m_remoteTeam[remote] < 0) {
+                        continue;
+                    }
+                    sprintf_s(teamLine, "T %d %d\n", m_remoteId[remote], m_remoteTeam[remote]);
+                    send(incoming, teamLine, static_cast<int>(strlen(teamLine)), 0);
+                }
             } else {
                 closesocket(incoming);
             }
         }
     }
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kMaxPeers; ++i) {
         if (m_sockets[i] == INVALID_SOCKET) {
             continue;
         }
@@ -4167,9 +8756,11 @@ void GameWindow::updateNetwork() {
                 const int remote = remoteSlot(m_peerId[i]);
                 if (m_peerId[i] != 0 && remote >= 0 && m_remoteLive[remote] && m_remoteId[remote] == m_peerId[i]) {
                     m_remoteLive[remote] = false;
+                    m_remotePose[remote] = false;
+                    m_remoteTeam[remote] = -1;
                     char leave[32];
                     sprintf_s(leave, "L %d\n", m_peerId[i]);
-                    for (int peer = 0; peer < 4; ++peer) {
+                    for (int peer = 0; peer < kMaxPeers; ++peer) {
                         if (peer != i && m_sockets[peer] != INVALID_SOCKET) {
                             send(m_sockets[peer], leave, static_cast<int>(strlen(leave)), 0);
                         }
@@ -4200,13 +8791,79 @@ void GameWindow::updateNetwork() {
     if (m_netSendTimer >= 0.05f) {
         m_netSendTimer = 0.0f;
         sendLocalState();
+        if (m_hosting) {
+            sendTeamState();
+        }
+    }
+}
+
+void GameWindow::updateRemotePlayers(float dt) {
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        if (!m_remoteLive[i] || !m_remotePose[i]) {
+            continue;
+        }
+        const float blend = dt * 14.0f;
+        const float follow = blend > 1.0f ? 1.0f : blend;
+        m_remoteX[i] += (m_remoteTargetX[i] - m_remoteX[i]) * follow;
+        m_remoteZ[i] += (m_remoteTargetZ[i] - m_remoteZ[i]) * follow;
+        float yawDelta = m_remoteTargetYaw[i] - m_remoteYaw[i];
+        while (yawDelta > 3.14159265f) {
+            yawDelta -= 6.2831853f;
+        }
+        while (yawDelta < -3.14159265f) {
+            yawDelta += 6.2831853f;
+        }
+        m_remoteYaw[i] += yawDelta * follow;
+
+        float supportY = m_remoteY[i];
+        const bool supported = standAt(m_remoteX[i], m_remoteZ[i], m_remoteY[i], supportY);
+        const bool airborne = supported && m_remoteTargetY[i] > supportY + 0.14f;
+        float standY = m_remoteTargetY[i];
+        if (!airborne && supported && supportY > standY) {
+            standY = supportY;
+        }
+        const float delta = standY - m_remoteY[i];
+        if (airborne) {
+            m_remoteY[i] += delta * follow;
+        } else if (delta > 0.001f && delta <= kMaxSmoothStep) {
+            const float rise = kStepClimbSpeed * dt;
+            m_remoteY[i] += delta < rise ? delta : rise;
+        } else if (delta < -0.001f && delta >= -kMaxSmoothStep) {
+            const float drop = kStepDropSpeed * dt;
+            m_remoteY[i] += -delta < drop ? delta : -drop;
+        } else {
+            m_remoteY[i] += delta * follow;
+        }
+        m_remoteAnimTime[i] += dt;
+        if (m_remoteHealth[i] <= 0.0f) {
+            m_remoteRagdollTime[i] += dt;
+        } else {
+            m_remoteRagdollTime[i] = 0.0f;
+        }
+        if (m_remoteShootAnim[i] > 0.0f) {
+            m_remoteShootAnim[i] -= dt;
+            if (m_remoteShootAnim[i] < 0.0f) {
+                m_remoteShootAnim[i] = 0.0f;
+            }
+        }
+    }
+    for (int i = 0; i < kDummyMax; ++i) {
+        if (m_dummyLive[i]) {
+            m_dummyAnimTime[i] += dt;
+            if (m_dummyHealth[i] <= 0.0f) {
+                m_dummyDeathTime[i] += dt;
+            } else {
+                m_dummyDeathTime[i] = 0.0f;
+            }
+        }
     }
 }
 
 void GameWindow::drawRemotePlayers() {
     const UINT stride = sizeof(Vertex);
     const UINT offset = 0;
-    for (int i = 0; i < 8; ++i) {
+    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    for (int i = 0; i < kMaxRemotes; ++i) {
         if (!m_remoteLive[i]) {
             continue;
         }
@@ -4217,15 +8874,142 @@ void GameWindow::drawRemotePlayers() {
         pose.yaw = m_remoteYaw[i];
         pose.heightScale = 1.0f;
         pose.grounded = true;
-        Vertex verts[kPlayerVertexCapacity];
-        const UINT count = buildPlayerMesh(pose, verts, kPlayerVertexCapacity);
+        pose.team = m_remoteTeam[i] == kTeamRed ? kTeamRed : kTeamBlue;
+        const float rdx = m_remoteX[i] - m_remotePrevX[i];
+        const float rdz = m_remoteZ[i] - m_remotePrevZ[i];
+        pose.moveBlend = (rdx * rdx + rdz * rdz) > 0.0004f || m_remoteWalkLive[i] ? 1.0f : 0.0f;
+        pose.walkPhase = m_remoteAnimTime[i] * 8.0f;
+        pose.animTime = m_remoteAnimTime[i];
+        pose.shootBlend = m_remoteAutoLive[i] ? 1.0f : (m_remoteShootAnim[i] > 0.0f ? (m_remoteShootAnim[i] / 0.28f) : 0.0f);
+        pose.ragdoll = m_remoteHealth[i] <= 0.0f;
+        pose.ragdollTime = pose.ragdoll ? m_remoteRagdollTime[i] : 0.0f;
+        if (pose.ragdoll) {
+            pose.moveBlend = 0.0f;
+            pose.shootBlend = 0.0f;
+            pose.grounded = true;
+        }
+        float supportY = m_remoteY[i];
+        if (!pose.ragdoll && standAt(m_remoteX[i], m_remoteZ[i], m_remoteY[i], supportY) && m_remoteY[i] > supportY + 0.14f) {
+            pose.grounded = false;
+        }
+        std::vector<Vertex> verts(kPlayerVertexCapacity);
+        const UINT count = buildPlayerMesh(pose, verts.data(), kPlayerVertexCapacity);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            std::memcpy(mapped.pData, verts, sizeof(Vertex) * count);
+            std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
             m_context->Unmap(m_playerVB.Get(), 0);
         }
         m_context->IASetVertexBuffers(0, 1, m_playerVB.GetAddressOf(), &stride, &offset);
-        m_context->Draw(count, 0);
+        if (m_wallhack) {
+            for (UINT v = 0; v < count; ++v) {
+                verts[v].r = 0.18f;
+                verts[v].g = 0.92f;
+                verts[v].b = 0.22f;
+            }
+            if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+                m_context->Unmap(m_playerVB.Get(), 0);
+            }
+            m_context->OMSetDepthStencilState(m_depthOccluded.Get(), 0);
+            m_context->Draw(count, 0);
+            for (UINT v = 0; v < count; ++v) {
+                verts[v].r = 0.95f;
+                verts[v].g = 0.16f;
+                verts[v].b = 0.14f;
+            }
+            if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+                m_context->Unmap(m_playerVB.Get(), 0);
+            }
+            m_context->OMSetDepthStencilState(m_depthRead.Get(), 0);
+            m_context->Draw(count, 0);
+            m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+        } else {
+            m_context->Draw(count, 0);
+        }
+        if (m_remoteHealth[i] <= 0.0f && m_remoteRevivable[i] && remoteIsTeammate(i)) {
+            for (UINT v = 0; v < count; ++v) {
+                verts[v].r = 0.18f;
+                verts[v].g = 0.95f;
+                verts[v].b = 0.28f;
+            }
+            if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+                m_context->Unmap(m_playerVB.Get(), 0);
+            }
+            m_context->OMSetDepthStencilState(m_depthOff.Get(), 0);
+            m_context->Draw(count, 0);
+            m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+        }
+        m_remotePrevX[i] = m_remoteX[i];
+        m_remotePrevZ[i] = m_remoteZ[i];
+    }
+    for (int i = 0; i < kDummyMax; ++i) {
+        if (!m_dummyLive[i]) {
+            continue;
+        }
+        PlayerPose pose{};
+        pose.x = m_dummyX[i];
+        pose.y = m_dummyY[i];
+        pose.z = m_dummyZ[i];
+        pose.yaw = m_dummyYaw[i];
+        pose.heightScale = 1.0f;
+        pose.grounded = true;
+        pose.team = m_dummyTeamOf[i] == kTeamRed ? kTeamRed : kTeamBlue;
+        pose.animTime = m_dummyAnimTime[i];
+        pose.moveBlend = 0.0f;
+        pose.shootBlend = 0.0f;
+        pose.ragdoll = m_dummyHealth[i] <= 0.0f;
+        pose.ragdollTime = pose.ragdoll ? m_dummyDeathTime[i] : 0.0f;
+        std::vector<Vertex> verts(kPlayerVertexCapacity);
+        const UINT count = buildPlayerMesh(pose, verts.data(), kPlayerVertexCapacity);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+            m_context->Unmap(m_playerVB.Get(), 0);
+        }
+        m_context->IASetVertexBuffers(0, 1, m_playerVB.GetAddressOf(), &stride, &offset);
+        if (m_wallhack) {
+            for (UINT v = 0; v < count; ++v) {
+                verts[v].r = 0.18f;
+                verts[v].g = 0.92f;
+                verts[v].b = 0.22f;
+            }
+            if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+                m_context->Unmap(m_playerVB.Get(), 0);
+            }
+            m_context->OMSetDepthStencilState(m_depthOccluded.Get(), 0);
+            m_context->Draw(count, 0);
+            for (UINT v = 0; v < count; ++v) {
+                verts[v].r = 0.95f;
+                verts[v].g = 0.16f;
+                verts[v].b = 0.14f;
+            }
+            if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+                m_context->Unmap(m_playerVB.Get(), 0);
+            }
+            m_context->OMSetDepthStencilState(m_depthRead.Get(), 0);
+            m_context->Draw(count, 0);
+            m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+        } else {
+            m_context->Draw(count, 0);
+        }
+        if (m_dummyHealth[i] <= 0.0f && m_dummyRevivable[i] && dummyIsTeammate(i)) {
+            for (UINT v = 0; v < count; ++v) {
+                verts[v].r = 0.18f;
+                verts[v].g = 0.95f;
+                verts[v].b = 0.28f;
+            }
+            if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+                m_context->Unmap(m_playerVB.Get(), 0);
+            }
+            m_context->OMSetDepthStencilState(m_depthOff.Get(), 0);
+            m_context->Draw(count, 0);
+            m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+        }
     }
 }
 
@@ -4233,6 +9017,7 @@ void GameWindow::openNetworkView() {
     if (m_netHwnd) {
         ShowWindow(m_netHwnd, SW_SHOW);
         SetForegroundWindow(m_netHwnd);
+        syncMenuCursor();
         return;
     }
     static bool registered = false;
@@ -4257,6 +9042,7 @@ void GameWindow::openNetworkView() {
     if (m_netHwnd) {
         ShowWindow(m_netHwnd, SW_SHOW);
     }
+    syncMenuCursor();
 }
 
 LRESULT CALLBACK GameWindow::netProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -4323,6 +9109,9 @@ LRESULT GameWindow::handleNet(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (LOWORD(wp) == 5005) {
             joinGame();
             SetWindowTextW(GetDlgItem(hwnd, 5007), m_sockets[0] != INVALID_SOCKET ? L"Connected." : L"Could not connect. Paste the host Share address.");
+            if (m_sockets[0] != INVALID_SOCKET) {
+                enterMatch();
+            }
         } else if (LOWORD(wp) == 5008) {
             copyShareAddress();
             SetWindowTextW(GetDlgItem(hwnd, 5007), m_shareAddress[0] ? L"Share address copied." : L"Host first to get a share address.");
@@ -4335,9 +9124,1040 @@ LRESULT GameWindow::handleNet(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
+        syncMenuCursor();
         return 0;
     case WM_DESTROY:
         m_netHwnd = nullptr;
+        syncMenuCursor();
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void GameWindow::applyPlayerName(const wchar_t* text) {
+    char utf8[64] = {};
+    WideCharToMultiByte(CP_UTF8, 0, text ? text : L"", -1, utf8, 64, nullptr, nullptr);
+    char clean[24] = {};
+    int n = 0;
+    for (int i = 0; utf8[i] != '\0' && n < 16; ++i) {
+        const char ch = utf8[i];
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            clean[n++] = ch;
+        } else if (ch == ' ' || ch == '_') {
+            clean[n++] = '_';
+        }
+    }
+    if (n == 0) {
+        strncpy_s(m_playerName, "Player", _TRUNCATE);
+    } else {
+        strncpy_s(m_playerName, clean, _TRUNCATE);
+    }
+    sendName();
+}
+
+void GameWindow::openNameView() {
+    if (m_nameHwnd) {
+        ShowWindow(m_nameHwnd, SW_SHOW);
+        SetForegroundWindow(m_nameHwnd);
+        syncMenuCursor();
+        return;
+    }
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW nameClass{};
+        nameClass.cbSize = sizeof(nameClass);
+        nameClass.lpfnWndProc = &GameWindow::nameProc;
+        nameClass.hInstance = m_instance;
+        nameClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        nameClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        nameClass.lpszClassName = L"Project1NameView";
+        RegisterClassExW(&nameClass);
+        registered = true;
+    }
+    RECT game{};
+    GetWindowRect(m_hwnd, &game);
+    CreateWindowExW(
+        WS_EX_APPWINDOW, L"Project1NameView", L"Player Name",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        game.left + 56, game.top + 80, 430, 170,
+        m_hwnd, nullptr, m_instance, this);
+    if (m_nameHwnd) {
+        ShowWindow(m_nameHwnd, SW_SHOW);
+    }
+    syncMenuCursor();
+}
+
+LRESULT CALLBACK GameWindow::nameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    GameWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* created = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = static_cast<GameWindow*>(created->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_nameHwnd = hwnd;
+    } else {
+        self = reinterpret_cast<GameWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!self) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    return self->handleName(hwnd, msg, wp, lp);
+}
+
+LRESULT GameWindow::handleName(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        wchar_t nameText[24] = {};
+        MultiByteToWideChar(CP_UTF8, 0, m_playerName, -1, nameText, 24);
+        CreateWindowExW(0, L"STATIC", L"Name", WS_CHILD | WS_VISIBLE, 16, 18, 60, 20, hwnd, nullptr, m_instance, nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nameText, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 80, 16, 310, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(6001)), m_instance, nullptr);
+        SendMessageW(GetDlgItem(hwnd, 6001), EM_SETLIMITTEXT, 16, 0);
+        CreateWindowExW(0, L"BUTTON", L"Apply", WS_CHILD | WS_VISIBLE, 80, 56, 80, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(6002)), m_instance, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Letters, numbers, and spaces. Save Settings to keep it.", WS_CHILD | WS_VISIBLE, 16, 96, 390, 20, hwnd, nullptr, m_instance, nullptr);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == 6002) {
+            wchar_t text[24] = {};
+            GetWindowTextW(GetDlgItem(hwnd, 6001), text, 24);
+            applyPlayerName(text);
+            wchar_t shown[24] = {};
+            MultiByteToWideChar(CP_UTF8, 0, m_playerName, -1, shown, 24);
+            SetWindowTextW(GetDlgItem(hwnd, 6001), shown);
+        }
+        return 0;
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        syncMenuCursor();
+        return 0;
+    case WM_DESTROY:
+        m_nameHwnd = nullptr;
+        syncMenuCursor();
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int GameWindow::magSizeFor(int weapon) const {
+    const WeaponDef& def = weaponDef(weapon);
+    if (def.sniper) {
+        return 5;
+    }
+    if (def.pistol) {
+        return 12;
+    }
+    if (weapon == 9 || weapon == 10 || weapon == 11) {
+        return 8;
+    }
+    return 30;
+}
+
+void GameWindow::refillMagazines() {
+    for (int i = 0; i < kWeaponCount; ++i) {
+        m_mag[i] = magSizeFor(i);
+    }
+}
+
+void GameWindow::startReload() {
+    if (m_reloadLeft > 0.0f || m_health <= 0.0f || m_hotbarId[m_hotbar] != 1) {
+        return;
+    }
+    const int magSize = magSizeFor(m_weaponIndex);
+    if (m_mag[m_weaponIndex] >= magSize) {
+        return;
+    }
+    const bool sniper = weaponDef(m_weaponIndex).sniper;
+    m_reloadLeft = sniper ? kSniperReloadTime : kRifleReloadTime;
+    stopAutoFire();
+    playSoundFile(sniper ? L"sniper_reload.mp3" : L"ar_reload.mp3", L"reload", false, 1, m_playerX, m_playerY, m_playerZ, false);
+}
+
+void GameWindow::updateReload(float dt) {
+    if (m_reloadLeft <= 0.0f) {
+        return;
+    }
+    m_reloadLeft -= dt;
+    if (m_reloadLeft <= 0.0f) {
+        m_reloadLeft = 0.0f;
+        m_mag[m_weaponIndex] = magSizeFor(m_weaponIndex);
+    }
+}
+
+void GameWindow::noteCombat() {
+    m_quietTime = 0.0f;
+    if (m_birdsLive) {
+        stopSound(L"birds");
+        m_birdsLive = false;
+        m_birdsGain = 0.0f;
+    }
+}
+
+void GameWindow::updateBirds(float dt) {
+    m_quietTime += dt;
+    if (m_quietTime < kQuietBirdsDelay) {
+        return;
+    }
+    if (!m_birdsLive) {
+        playSoundFile(L"birds_onnoshots.mp3", L"birds", true, 0, m_playerX, m_playerY, m_playerZ, true, 0.01f);
+        m_birdsLive = true;
+        m_birdsGain = 0.0f;
+    }
+    m_birdsGain += dt * (kBirdsGain / kBirdsFadeTime);
+    if (m_birdsGain > kBirdsGain) {
+        m_birdsGain = kBirdsGain;
+    }
+    setSoundVolume(L"birds", 0, m_playerX, m_playerY, m_playerZ, true, m_birdsGain);
+}
+
+bool GameWindow::dummyIsTeammate(int dummy) const {
+    return dummy >= 0 && dummy < kDummyMax && m_dummyLive[dummy] && m_dummyTeamOf[dummy] == m_team;
+}
+
+void GameWindow::hurtDummy(int dummy, float amount, int weapon) {
+    if (dummy < 0 || dummy >= kDummyMax || !m_dummyLive[dummy] || m_dummyHealth[dummy] <= 0.0f) {
+        return;
+    }
+    const float before = m_dummyHealth[dummy];
+    m_dummyHealth[dummy] -= amount;
+    if (m_dummyHealth[dummy] < 0.0f) {
+        m_dummyHealth[dummy] = 0.0f;
+    }
+    if (before > 0.0f && m_dummyHealth[dummy] <= 0.0f) {
+        const bool teammate = dummyIsTeammate(dummy);
+        m_dummyDeathTime[dummy] = 0.0f;
+        ++m_kills;
+        noteKillstreak();
+        if (!teammate) {
+            awardTeamKill();
+        }
+        noteKill(kDummyIdBase + dummy, weapon);
+    }
+}
+
+void GameWindow::applyDummyHit(int dummy, int part, float hitX, float hitY, float hitZ, bool headshotKill) {
+    if (dummyIsTeammate(dummy)) {
+        return;
+    }
+    float damage = part == 1 ? (headshotKill ? 100.0f : 80.0f) : 28.0f;
+    if (weaponDef(m_weaponIndex).automatic) {
+        damage = part == 1 ? 34.0f : 17.0f;
+    }
+    hurtDummy(dummy, damage, m_weaponIndex);
+    spawnBlood(hitX, hitY, hitZ);
+    playSoundFile(L"minecraft_hit_soundmp3converter_WmKv8sp.mp3", L"hit", false, 1, m_playerX, m_playerY, m_playerZ, true);
+    m_hitMarker = 0.18f;
+}
+
+int GameWindow::spawnDummyAtAim() {
+    float ox, oy, oz, dx, dy, dz;
+    aimRay(ox, oy, oz, dx, dy, dz);
+    float hitX = ox + dx * 12.0f;
+    float hitY = oy + dy * 12.0f;
+    float hitZ = oz + dz * 12.0f;
+    bool hit = false;
+    for (float t = 0.4f; t <= 48.0f; t += 0.18f) {
+        const float x = ox + dx * t;
+        const float y = oy + dy * t;
+        const float z = oz + dz * t;
+        float ground = 0.0f;
+        const bool groundHit = standAt(x, z, y + 1.0f, ground);
+        if ((groundHit && y <= ground + 0.12f) || sceneryBlocksShot(x, y, z)) {
+            hitX = x;
+            hitY = groundHit ? ground : y;
+            hitZ = z;
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        float ground = 0.0f;
+        if (standAt(hitX, hitZ, m_playerY + 2.0f, ground)) {
+            hitY = ground;
+        }
+    }
+    int slot = -1;
+    for (int i = 0; i < kDummyMax; ++i) {
+        if (!m_dummyLive[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+    }
+    m_dummyLive[slot] = true;
+    m_dummyX[slot] = hitX;
+    m_dummyY[slot] = hitY;
+    m_dummyZ[slot] = hitZ;
+    m_dummyYaw[slot] = m_yaw + 3.14159265f;
+    m_dummyHealth[slot] = 100.0f;
+    m_dummyTeamOf[slot] = m_dummyTeam == kTeamRed ? kTeamRed : kTeamBlue;
+    m_dummyGasTime[slot] = 0.0f;
+    m_dummyDeathTime[slot] = 0.0f;
+    m_dummyRevivable[slot] = false;
+    return slot;
+}
+
+void GameWindow::spawnDownedTeammate() {
+    const int slot = spawnDummyAtAim();
+    if (slot < 0) {
+        return;
+    }
+    m_dummyTeamOf[slot] = m_team;
+    m_dummyHealth[slot] = 0.0f;
+    m_dummyDeathTime[slot] = 0.0f;
+    m_dummyRevivable[slot] = true;
+}
+
+void GameWindow::syncDevMenu() {
+    HMENU dev = GetSubMenu(GetMenu(m_hwnd), 1);
+    if (!dev) {
+        return;
+    }
+    CheckMenuItem(dev, kDevThirdPersonCommand, m_firstPerson ? MF_UNCHECKED : MF_CHECKED);
+    CheckMenuItem(dev, kDevTeamBlueCommand, m_dummyTeam == kTeamBlue ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(dev, kDevTeamRedCommand, m_dummyTeam == kTeamRed ? MF_CHECKED : MF_UNCHECKED);
+    EnableMenuItem(dev, kDevUnlockCommand, m_devUnlocked ? MF_GRAYED : MF_ENABLED);
+}
+
+bool GameWindow::requireDev(UINT command) {
+    if (m_devUnlocked) {
+        return true;
+    }
+    m_devPending = command;
+    openDevPass();
+    return false;
+}
+
+void GameWindow::runDevCommand(UINT command) {
+    if (command == kDevUnlockCommand) {
+        m_devUnlocked = true;
+        syncDevMenu();
+        return;
+    }
+    if (command == kDevMortarCommand) {
+        grantMortar();
+        return;
+    }
+    if (command == kDevGasCommand) {
+        grantGas();
+        return;
+    }
+    if (command == kDevFireCommand) {
+        grantFire();
+        return;
+    }
+    if (command == kDevThirdPersonCommand) {
+        m_firstPerson = !m_firstPerson;
+        syncDevMenu();
+        return;
+    }
+    if (command == kDevSpawnCommand) {
+        spawnDummyAtAim();
+        return;
+    }
+    if (command == kDevDownedCommand) {
+        spawnDownedTeammate();
+        return;
+    }
+    if (command == kDevWinCommand) {
+        finishMatch();
+        return;
+    }
+    if (command == kDevRestartCommand) {
+        restartMatch();
+        return;
+    }
+    if (command == kDevWeatherClearCommand || command == kDevWeatherFogCommand || command == kDevWeatherRainCommand) {
+        int weather = kWeatherClear;
+        if (command == kDevWeatherFogCommand) {
+            weather = kWeatherFog;
+        } else if (command == kDevWeatherRainCommand) {
+            weather = kWeatherRain;
+        }
+        if (m_hosting || m_sockets[0] == INVALID_SOCKET) {
+            applyWeather(weather);
+        } else {
+            char line[32];
+            sprintf_s(line, "R %d\n", weather);
+            sendNetLine(line);
+        }
+        return;
+    }
+    if (command == kDevTeamBlueCommand) {
+        m_dummyTeam = kTeamBlue;
+        syncDevMenu();
+        return;
+    }
+    if (command == kDevTeamRedCommand) {
+        m_dummyTeam = kTeamRed;
+        syncDevMenu();
+        return;
+    }
+    if (command == kDevWallhackCommand) {
+        m_wallhack = !m_wallhack;
+        if (m_devMenuHwnd) {
+            SetWindowTextW(GetDlgItem(m_devMenuHwnd, kDevWallhackCommand), m_wallhack ? L"Wallhack On" : L"Wallhack Off");
+        }
+        return;
+    }
+    if (command == kDevKickCommand) {
+        if (!m_devMenuHwnd) {
+            return;
+        }
+        HWND list = GetDlgItem(m_devMenuHwnd, kDevPlayerListId);
+        const int sel = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
+        if (sel < 0) {
+            return;
+        }
+        const int id = static_cast<int>(SendMessageW(list, LB_GETITEMDATA, static_cast<WPARAM>(sel), 0));
+        wchar_t reasonWide[96] = {};
+        GetWindowTextW(GetDlgItem(m_devMenuHwnd, kDevReasonEditId), reasonWide, 96);
+        char reason[96] = {};
+        WideCharToMultiByte(CP_UTF8, 0, reasonWide, -1, reason, 96, nullptr, nullptr);
+        for (int i = 0; reason[i] != '\0'; ++i) {
+            if (reason[i] == '\n' || reason[i] == '\r') {
+                reason[i] = ' ';
+            }
+        }
+        if (reason[0] == '\0') {
+            strncpy_s(reason, "none", _TRUNCATE);
+        }
+        applyKick(id, reason);
+        refreshDevPlayers();
+    }
+}
+
+void GameWindow::refreshDevPlayers() {
+    if (!m_devMenuHwnd) {
+        return;
+    }
+    HWND list = GetDlgItem(m_devMenuHwnd, kDevPlayerListId);
+    if (!list) {
+        return;
+    }
+    const int sel = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
+    const int selId = sel >= 0 ? static_cast<int>(SendMessageW(list, LB_GETITEMDATA, static_cast<WPARAM>(sel), 0)) : 0;
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    int restore = -1;
+    for (int i = 0; i < kMaxRemotes; ++i) {
+        if (!m_remoteLive[i] || m_remoteId[i] == 0 || m_remoteId[i] == m_playerId) {
+            continue;
+        }
+        wchar_t name[32] = {};
+        MultiByteToWideChar(CP_UTF8, 0, m_remoteName[i][0] ? m_remoteName[i] : "PLAYER", -1, name, 32);
+        wchar_t row[64];
+        swprintf_s(row, L"%s  %d", name, m_remoteKills[i]);
+        const int index = static_cast<int>(SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row)));
+        SendMessageW(list, LB_SETITEMDATA, static_cast<WPARAM>(index), static_cast<LPARAM>(m_remoteId[i]));
+        if (m_remoteId[i] == selId) {
+            restore = index;
+        }
+    }
+    if (restore >= 0) {
+        SendMessageW(list, LB_SETCURSEL, static_cast<WPARAM>(restore), 0);
+    }
+}
+
+void GameWindow::applyKick(int id, const char* reason) {
+    if (id == 0 || id == m_playerId) {
+        return;
+    }
+    if (m_hosting) {
+        kickPlayer(id, reason);
+        return;
+    }
+    char line[128];
+    sprintf_s(line, "X %d %s\n", id, reason && reason[0] ? reason : "none");
+    sendNetLine(line);
+}
+
+void GameWindow::kickPlayer(int id, const char* reason) {
+    if (!m_hosting || id == 0 || id == m_playerId) {
+        return;
+    }
+    char kickLine[128];
+    sprintf_s(kickLine, "X %d %s\n", id, reason && reason[0] ? reason : "none");
+    for (int i = 0; i < kMaxPeers; ++i) {
+        if (m_sockets[i] != INVALID_SOCKET && m_peerId[i] == id) {
+            send(m_sockets[i], kickLine, static_cast<int>(strlen(kickLine)), 0);
+            closesocket(m_sockets[i]);
+            m_sockets[i] = INVALID_SOCKET;
+            m_peerId[i] = 0;
+            m_netLen[i] = 0;
+        }
+    }
+    const int remote = remoteSlot(id);
+    if (remote >= 0) {
+        m_remoteLive[remote] = false;
+        m_remotePose[remote] = false;
+        m_remoteTeam[remote] = -1;
+        m_remoteKills[remote] = 0;
+    }
+    char leave[32];
+    sprintf_s(leave, "L %d\n", id);
+    for (int i = 0; i < kMaxPeers; ++i) {
+        if (m_sockets[i] != INVALID_SOCKET) {
+            send(m_sockets[i], leave, static_cast<int>(strlen(leave)), 0);
+        }
+    }
+}
+
+void GameWindow::openDevPass() {
+    if (m_devPassHwnd) {
+        ShowWindow(m_devPassHwnd, SW_SHOW);
+        SetForegroundWindow(m_devPassHwnd);
+        syncMenuCursor();
+        return;
+    }
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW passClass{};
+        passClass.cbSize = sizeof(passClass);
+        passClass.lpfnWndProc = &GameWindow::devPassProc;
+        passClass.hInstance = m_instance;
+        passClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        passClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        passClass.lpszClassName = L"Project1DevPassView";
+        RegisterClassExW(&passClass);
+        registered = true;
+    }
+    RECT game{};
+    GetWindowRect(m_hwnd, &game);
+    CreateWindowExW(
+        WS_EX_APPWINDOW, L"Project1DevPassView", L"Dev",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        game.left + 64, game.top + 88, 360, 160,
+        m_hwnd, nullptr, m_instance, this);
+    if (m_devPassHwnd) {
+        ShowWindow(m_devPassHwnd, SW_SHOW);
+    }
+    syncMenuCursor();
+}
+
+LRESULT CALLBACK GameWindow::devPassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    GameWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* created = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = static_cast<GameWindow*>(created->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_devPassHwnd = hwnd;
+    } else {
+        self = reinterpret_cast<GameWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!self) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    return self->handleDevPass(hwnd, msg, wp, lp);
+}
+
+LRESULT GameWindow::handleDevPass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        CreateWindowExW(0, L"STATIC", L"Password", WS_CHILD | WS_VISIBLE, 16, 18, 80, 20, hwnd, nullptr, m_instance, nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL, 100, 16, 220, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7001)), m_instance, nullptr);
+        SendMessageW(GetDlgItem(hwnd, 7001), EM_SETLIMITTEXT, 24, 0);
+        CreateWindowExW(0, L"BUTTON", L"Unlock", WS_CHILD | WS_VISIBLE, 100, 56, 80, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7002)), m_instance, nullptr);
+        CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 16, 96, 310, 20, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7003)), m_instance, nullptr);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == 7002) {
+            wchar_t text[32] = {};
+            GetWindowTextW(GetDlgItem(hwnd, 7001), text, 32);
+            if (hashDevPass(text) == kDevPassHash) {
+                m_devUnlocked = true;
+                SetWindowTextW(GetDlgItem(hwnd, 7001), L"");
+                ShowWindow(hwnd, SW_HIDE);
+                syncDevMenu();
+                const UINT pending = m_devPending;
+                m_devPending = 0;
+                if (pending == kDevMenuCommand || pending == kDevUnlockCommand || pending == 0) {
+                    openDevMenu();
+                } else if (pending != 0) {
+                    runDevCommand(pending);
+                }
+                syncMenuCursor();
+            } else {
+                SetWindowTextW(GetDlgItem(hwnd, 7003), L"Wrong password.");
+                SetWindowTextW(GetDlgItem(hwnd, 7001), L"");
+            }
+        }
+        return 0;
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        m_devPending = 0;
+        syncMenuCursor();
+        return 0;
+    case WM_DESTROY:
+        m_devPassHwnd = nullptr;
+        syncMenuCursor();
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+bool GameWindow::createUiText() {
+    releaseUiText();
+    if (!m_swap || !m_device) {
+        return false;
+    }
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT hr = S_OK;
+    if (!m_d2dFactory) {
+        hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), nullptr, reinterpret_cast<void**>(m_d2dFactory.GetAddressOf()));
+        if (FAILED(hr)) {
+            return false;
+        }
+    }
+    if (!m_d2dDevice) {
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+        hr = m_device.As(&dxgiDevice);
+        if (FAILED(hr)) {
+            return false;
+        }
+        hr = m_d2dFactory->CreateDevice(dxgiDevice.Get(), &m_d2dDevice);
+        if (FAILED(hr)) {
+            return false;
+        }
+    }
+    if (!m_d2dTarget) {
+        hr = m_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_d2dTarget);
+        if (FAILED(hr)) {
+            return false;
+        }
+    }
+    if (!m_writeFactory) {
+        hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(m_writeFactory.GetAddressOf()));
+        if (FAILED(hr)) {
+            return false;
+        }
+    }
+    if (!m_titleFormat) {
+        hr = m_writeFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 56.0f, L"en-us", &m_titleFormat);
+        if (FAILED(hr)) {
+            return false;
+        }
+        m_titleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_titleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    if (!m_menuFormat) {
+        hr = m_writeFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 26.0f, L"en-us", &m_menuFormat);
+        if (FAILED(hr)) {
+            return false;
+        }
+        m_menuFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_menuFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    if (!m_uiBrush) {
+        hr = m_d2dTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f), &m_uiBrush);
+        if (FAILED(hr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void GameWindow::releaseUiText() {
+    if (m_d2dTarget) {
+        m_d2dTarget->SetTarget(nullptr);
+    }
+    m_d2dBitmap.Reset();
+}
+
+void GameWindow::enterMatch() {
+    m_screen = GameScreen::Playing;
+    m_quitConfirm = false;
+    m_settingsFromPause = false;
+    m_kickReason[0] = '\0';
+    if (!m_hosting && m_sockets[0] == INVALID_SOCKET) {
+        rollWeather();
+    }
+    startCountdown();
+    if (m_netHwnd) {
+        ShowWindow(m_netHwnd, SW_HIDE);
+    }
+    setMouseLock(true);
+    syncMenuCursor();
+}
+
+void GameWindow::leaveToMenu() {
+    stopNetwork();
+    stopSound(L"rain");
+    stopSound(L"crow");
+    applyWeather(kWeatherClear);
+    m_screen = GameScreen::Menu;
+    m_quitConfirm = false;
+    m_settingsFromPause = false;
+    m_dead = false;
+    m_health = 100.0f;
+    setMouseLock(false);
+    syncMenuCursor();
+}
+
+void GameWindow::updateFrontEnd(float dt) {
+    m_menuTime += dt;
+    const bool focused = GetForegroundWindow() == m_hwnd;
+    const bool esc = focused && keyDown(VK_ESCAPE);
+    if (esc && !m_escHeld) {
+        if (m_screen == GameScreen::Playing) {
+            m_screen = GameScreen::Pause;
+            m_quitConfirm = false;
+            m_looking = false;
+            m_aiming = false;
+            m_useHeld = false;
+            setMouseLock(false);
+            syncMenuCursor();
+        } else if (m_screen == GameScreen::Pause && !m_quitConfirm) {
+            m_screen = GameScreen::Playing;
+            setMouseLock(true);
+            syncMenuCursor();
+        } else if (m_screen == GameScreen::Pause && m_quitConfirm) {
+            m_quitConfirm = false;
+        } else if (m_screen == GameScreen::Settings) {
+            m_screen = m_settingsFromPause ? GameScreen::Pause : GameScreen::Menu;
+            syncMenuCursor();
+        }
+    }
+    m_escHeld = esc;
+    const bool zero = focused && keyDown('0');
+    if (zero && !m_zeroHeld) {
+        if (!m_devUnlocked) {
+            m_devPending = kDevMenuCommand;
+            openDevPass();
+        } else {
+            openDevMenu();
+        }
+    }
+    m_zeroHeld = zero;
+    static float devListAge = 0.0f;
+    devListAge += dt;
+    if (m_devMenuHwnd && IsWindowVisible(m_devMenuHwnd) && devListAge >= 0.5f) {
+        devListAge = 0.0f;
+        refreshDevPlayers();
+    }
+}
+
+void GameWindow::clickFrontEnd(int x, int y) {
+    const float width = static_cast<float>(m_clientW);
+    const float height = static_cast<float>(m_clientH);
+    auto hit = [&](float bx, float by, float bw, float bh) {
+        return static_cast<float>(x) >= bx && static_cast<float>(x) <= bx + bw &&
+               static_cast<float>(y) >= by && static_cast<float>(y) <= by + bh;
+    };
+    const float btnW = 280.0f;
+    const float btnH = 52.0f;
+    const float btnX = (width - btnW) * 0.5f;
+    if (m_screen == GameScreen::Menu) {
+        if (hit(btnX, height * 0.46f, btnW, btnH)) {
+            stopNetwork();
+            enterMatch();
+            return;
+        }
+        if (hit(btnX, height * 0.46f + 64.0f, btnW, btnH)) {
+            hostGame();
+            if (m_hosting) {
+                enterMatch();
+            } else {
+                openNetworkView();
+            }
+            return;
+        }
+        if (hit(btnX, height * 0.46f + 128.0f, btnW, btnH)) {
+            joinGame();
+            if (m_sockets[0] != INVALID_SOCKET) {
+                enterMatch();
+            } else {
+                openNetworkView();
+            }
+            return;
+        }
+        if (hit(btnX, height * 0.46f + 192.0f, btnW, btnH)) {
+            m_settingsFromPause = false;
+            m_screen = GameScreen::Settings;
+            return;
+        }
+    }
+    if (m_screen == GameScreen::Pause) {
+        if (m_quitConfirm) {
+            if (hit(width * 0.5f - 150.0f, height * 0.58f, 130.0f, 48.0f)) {
+                PostQuitMessage(0);
+                return;
+            }
+            if (hit(width * 0.5f + 20.0f, height * 0.58f, 130.0f, 48.0f)) {
+                m_quitConfirm = false;
+            }
+            return;
+        }
+        if (hit(btnX, height * 0.42f, btnW, btnH)) {
+            leaveToMenu();
+            return;
+        }
+        if (hit(btnX, height * 0.42f + 64.0f, btnW, btnH)) {
+            m_settingsFromPause = true;
+            m_screen = GameScreen::Settings;
+            return;
+        }
+        if (hit(btnX, height * 0.42f + 128.0f, btnW, btnH)) {
+            m_quitConfirm = true;
+        }
+        return;
+    }
+    if (m_screen == GameScreen::Settings) {
+        const float left = width * 0.5f - 220.0f;
+        const float rowH = 42.0f;
+        float rowY = 150.0f;
+        auto rowHit = [&](int index) {
+            return hit(left, rowY + static_cast<float>(index) * rowH, 440.0f, 36.0f);
+        };
+        if (rowHit(0)) {
+            openAudioView();
+        } else if (rowHit(1)) {
+            openAimView();
+        } else if (rowHit(2)) {
+            openNetworkView();
+        } else if (rowHit(3)) {
+            openNameView();
+        } else if (rowHit(4)) {
+            m_sizeIndex = (m_sizeIndex + 1) % kStandardSizeCount;
+            if (m_fullscreen) {
+                m_windowedW = kStandardSizes[m_sizeIndex].width;
+                m_windowedH = kStandardSizes[m_sizeIndex].height;
+            } else {
+                applyClientSize(kStandardSizes[m_sizeIndex].width, kStandardSizes[m_sizeIndex].height);
+            }
+        } else if (rowHit(5)) {
+            setFullscreen(!m_fullscreen);
+        } else if (rowHit(6)) {
+            saveSettings();
+        } else if (rowHit(7)) {
+            openMemoryView();
+        } else if (rowHit(8) && m_settingsFromPause) {
+            tryUnstuck();
+        } else if (rowHit(9)) {
+            static const float colors[][3] = {
+                {0.95f, 0.95f, 0.92f}, {0.20f, 0.95f, 0.28f}, {0.95f, 0.18f, 0.16f},
+                {0.20f, 0.85f, 0.95f}, {0.98f, 0.86f, 0.18f}, {0.95f, 0.35f, 0.85f},
+            };
+            int current = 0;
+            for (int i = 0; i < 6; ++i) {
+                if (std::fabs(m_crossR - colors[i][0]) < 0.02f && std::fabs(m_crossG - colors[i][1]) < 0.02f && std::fabs(m_crossB - colors[i][2]) < 0.02f) {
+                    current = i;
+                    break;
+                }
+            }
+            current = (current + 1) % 6;
+            m_crossR = colors[current][0];
+            m_crossG = colors[current][1];
+            m_crossB = colors[current][2];
+        } else if (rowHit(10)) {
+            m_screen = m_settingsFromPause ? GameScreen::Pause : GameScreen::Menu;
+        }
+    }
+}
+
+void GameWindow::drawUiText() {
+    if (!m_d2dTarget || !m_uiBrush || !m_swap || m_screen == GameScreen::Playing) {
+        return;
+    }
+    m_context->OMSetRenderTargets(0, nullptr, nullptr);
+    Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+    m_target->GetResource(&resource);
+    Microsoft::WRL::ComPtr<IDXGISurface> surface;
+    if (!resource || FAILED(resource.As(&surface))) {
+        m_context->OMSetRenderTargets(1, m_target.GetAddressOf(), m_depthView.Get());
+        return;
+    }
+    const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+    m_d2dBitmap.Reset();
+    if (FAILED(m_d2dTarget->CreateBitmapFromDxgiSurface(surface.Get(), &props, &m_d2dBitmap))) {
+        m_context->OMSetRenderTargets(1, m_target.GetAddressOf(), m_depthView.Get());
+        return;
+    }
+    m_d2dTarget->SetTarget(m_d2dBitmap.Get());
+    m_d2dTarget->BeginDraw();
+    m_d2dTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    const float width = static_cast<float>(m_clientW);
+    const float height = static_cast<float>(m_clientH);
+    auto fill = [&](float x, float y, float w, float h, float r, float g, float b, float a) {
+        m_uiBrush->SetColor(D2D1::ColorF(r, g, b, a));
+        m_d2dTarget->FillRectangle(D2D1::RectF(x, y, x + w, y + h), m_uiBrush.Get());
+    };
+    auto label = [&](const wchar_t* text, float x, float y, float w, float h, IDWriteTextFormat* format, float r, float g, float b) {
+        m_uiBrush->SetColor(D2D1::ColorF(r, g, b, 1.0f));
+        m_d2dTarget->DrawTextW(text, static_cast<UINT32>(wcslen(text)), format, D2D1::RectF(x, y, x + w, y + h), m_uiBrush.Get());
+    };
+    if (m_screen == GameScreen::Menu) {
+        fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.38f);
+        label(L"Counter Nigger 3", 0.0f, height * 0.18f, width, 80.0f, m_titleFormat.Get(), 0.98f, 0.92f, 0.78f);
+        const float btnW = 280.0f;
+        const float btnH = 52.0f;
+        const float btnX = (width - btnW) * 0.5f;
+        const wchar_t* items[] = {L"load", L"host", L"join", L"settings"};
+        for (int i = 0; i < 4; ++i) {
+            const float y = height * 0.46f + static_cast<float>(i) * 64.0f;
+            fill(btnX, y, btnW, btnH, 0.08f, 0.09f, 0.11f, 0.82f);
+            label(items[i], btnX, y, btnW, btnH, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
+        }
+        if (m_kickReason[0] != '\0') {
+            wchar_t kickText[160];
+            wchar_t reasonWide[96];
+            MultiByteToWideChar(CP_UTF8, 0, m_kickReason, -1, reasonWide, 96);
+            swprintf_s(kickText, L"moderation has removed you from the match: reason - %s", reasonWide);
+            fill(width * 0.5f - 360.0f, height * 0.78f, 720.0f, 56.0f, 0.22f, 0.06f, 0.05f, 0.90f);
+            label(kickText, width * 0.5f - 360.0f, height * 0.78f, 720.0f, 56.0f, m_menuFormat.Get(), 0.98f, 0.86f, 0.72f);
+        }
+    } else if (m_screen == GameScreen::Pause) {
+        fill(0.0f, 0.0f, width, height, 0.02f, 0.02f, 0.03f, 0.55f);
+        if (m_quitConfirm) {
+            label(L"are you sure?", 0.0f, height * 0.38f, width, 60.0f, m_titleFormat.Get(), 0.98f, 0.86f, 0.28f);
+            fill(width * 0.5f - 150.0f, height * 0.58f, 130.0f, 48.0f, 0.28f, 0.08f, 0.08f, 0.90f);
+            fill(width * 0.5f + 20.0f, height * 0.58f, 130.0f, 48.0f, 0.10f, 0.12f, 0.14f, 0.90f);
+            label(L"yes", width * 0.5f - 150.0f, height * 0.58f, 130.0f, 48.0f, m_menuFormat.Get(), 0.98f, 0.90f, 0.88f);
+            label(L"no", width * 0.5f + 20.0f, height * 0.58f, 130.0f, 48.0f, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
+        } else {
+            label(L"Counter Nigger 3", 0.0f, height * 0.18f, width, 70.0f, m_titleFormat.Get(), 0.98f, 0.92f, 0.78f);
+            const float btnW = 280.0f;
+            const float btnH = 52.0f;
+            const float btnX = (width - btnW) * 0.5f;
+            const wchar_t* items[] = {L"leave", L"settings", L"quit"};
+            for (int i = 0; i < 3; ++i) {
+                const float y = height * 0.42f + static_cast<float>(i) * 64.0f;
+                fill(btnX, y, btnW, btnH, 0.08f, 0.09f, 0.11f, 0.86f);
+                label(items[i], btnX, y, btnW, btnH, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
+            }
+        }
+    } else if (m_screen == GameScreen::Settings) {
+        fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.62f);
+        label(L"settings", 0.0f, 48.0f, width, 60.0f, m_titleFormat.Get(), 0.98f, 0.92f, 0.78f);
+        const float left = width * 0.5f - 220.0f;
+        wchar_t sizeText[64];
+        const int sizeIndex = (m_sizeIndex >= 0 && m_sizeIndex < kStandardSizeCount) ? m_sizeIndex : kDefaultSizeIndex;
+        swprintf_s(sizeText, L"window size  %s", kStandardSizes[sizeIndex].label);
+        wchar_t crossText[64];
+        swprintf_s(crossText, L"crosshair color");
+        const wchar_t* rows[] = {
+            L"audio", L"aim", L"network", L"player name", sizeText,
+            m_fullscreen ? L"fullscreen windowed  on" : L"fullscreen windowed  off",
+            L"save settings", L"memory view", L"unstuck", crossText, L"back",
+        };
+        for (int i = 0; i < 11; ++i) {
+            if (i == 8 && !m_settingsFromPause) {
+                continue;
+            }
+            const float y = 150.0f + static_cast<float>(i) * 42.0f;
+            fill(left, y, 440.0f, 36.0f, 0.08f, 0.09f, 0.11f, 0.86f);
+            label(rows[i], left, y, 440.0f, 36.0f, m_menuFormat.Get(), 0.94f, 0.94f, 0.90f);
+        }
+        fill(left + 360.0f, 150.0f + 9.0f * 42.0f + 8.0f, 22.0f, 20.0f, m_crossR, m_crossG, m_crossB, 1.0f);
+    }
+    m_d2dTarget->EndDraw();
+    m_d2dTarget->SetTarget(nullptr);
+    m_d2dBitmap.Reset();
+    D3D11_VIEWPORT viewport{};
+    viewport.Width = static_cast<float>(m_clientW);
+    viewport.Height = static_cast<float>(m_clientH);
+    viewport.MaxDepth = 1.0f;
+    m_context->RSSetViewports(1, &viewport);
+    m_context->RSSetState(m_rasterizer.Get());
+    m_context->OMSetRenderTargets(1, m_target.GetAddressOf(), m_depthView.Get());
+    m_context->IASetInputLayout(m_layout.Get());
+    m_context->VSSetShader(m_vertexShader.Get(), nullptr, 0);
+    m_context->PSSetShader(m_pixelShader.Get(), nullptr, 0);
+    ID3D11Buffer* constants = m_frameCB.Get();
+    m_context->VSSetConstantBuffers(0, 1, &constants);
+    m_context->PSSetConstantBuffers(0, 1, &constants);
+}
+
+void GameWindow::openDevMenu() {
+    if (m_devMenuHwnd) {
+        ShowWindow(m_devMenuHwnd, SW_SHOW);
+        SetForegroundWindow(m_devMenuHwnd);
+        refreshDevPlayers();
+        syncMenuCursor();
+        return;
+    }
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW devClass{};
+        devClass.cbSize = sizeof(devClass);
+        devClass.lpfnWndProc = &GameWindow::devMenuProc;
+        devClass.hInstance = m_instance;
+        devClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        devClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        devClass.lpszClassName = L"Project1DevMenu";
+        RegisterClassExW(&devClass);
+        registered = true;
+    }
+    RECT game{};
+    GetWindowRect(m_hwnd, &game);
+    CreateWindowExW(
+        WS_EX_APPWINDOW, L"Project1DevMenu", L"Dev",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        game.left + 64, game.top + 80, 300, 780,
+        m_hwnd, nullptr, m_instance, this);
+    if (m_devMenuHwnd) {
+        ShowWindow(m_devMenuHwnd, SW_SHOW);
+    }
+    syncMenuCursor();
+}
+
+LRESULT CALLBACK GameWindow::devMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    GameWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* created = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = static_cast<GameWindow*>(created->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_devMenuHwnd = hwnd;
+    } else {
+        self = reinterpret_cast<GameWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!self) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    return self->handleDevMenu(hwnd, msg, wp, lp);
+}
+
+LRESULT GameWindow::handleDevMenu(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        CreateWindowExW(0, L"BUTTON", L"Grant Mortar Strike", WS_CHILD | WS_VISIBLE, 16, 16, 230, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevMortarCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Grant Gas Strike", WS_CHILD | WS_VISIBLE, 16, 52, 230, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevGasCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Grant FireBomb", WS_CHILD | WS_VISIBLE, 16, 88, 230, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevFireCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Third Person", WS_CHILD | WS_VISIBLE, 16, 124, 230, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevThirdPersonCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Spawn Player", WS_CHILD | WS_VISIBLE, 16, 160, 230, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevSpawnCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Dummy Team Blue", WS_CHILD | WS_VISIBLE, 16, 196, 230, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevTeamBlueCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Dummy Team Red", WS_CHILD | WS_VISIBLE, 16, 232, 230, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevTeamRedCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Wallhack Off", WS_CHILD | WS_VISIBLE, 16, 268, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevWallhackCommand)), m_instance, nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY, 16, 304, 250, 96, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevPlayerListId)), m_instance, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Kick reason", WS_CHILD | WS_VISIBLE, 16, 408, 250, 18, hwnd, nullptr, m_instance, nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 16, 428, 250, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevReasonEditId)), m_instance, nullptr);
+        SendMessageW(GetDlgItem(hwnd, kDevReasonEditId), EM_SETLIMITTEXT, 80, 0);
+        CreateWindowExW(0, L"BUTTON", L"Kick Player", WS_CHILD | WS_VISIBLE, 16, 460, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevKickCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Spawn Downed Teammate", WS_CHILD | WS_VISIBLE, 16, 496, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevDownedCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Win Match", WS_CHILD | WS_VISIBLE, 16, 532, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevWinCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Restart Match", WS_CHILD | WS_VISIBLE, 16, 568, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevRestartCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Weather Clear", WS_CHILD | WS_VISIBLE, 16, 604, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevWeatherClearCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Weather Fog", WS_CHILD | WS_VISIBLE, 16, 640, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevWeatherFogCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Weather Rain", WS_CHILD | WS_VISIBLE, 16, 676, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevWeatherRainCommand)), m_instance, nullptr);
+        refreshDevPlayers();
+        return 0;
+    case WM_COMMAND:
+        runDevCommand(LOWORD(wp));
+        return 0;
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        syncMenuCursor();
+        return 0;
+    case WM_DESTROY:
+        m_devMenuHwnd = nullptr;
+        syncMenuCursor();
         return 0;
     default:
         break;

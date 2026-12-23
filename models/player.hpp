@@ -2,7 +2,7 @@
 
 #include "vertex.hpp"
 
-inline constexpr unsigned kPlayerVertexCapacity = 2048;
+inline constexpr unsigned kPlayerVertexCapacity = 65536;
 
 struct PlayerPose {
     float x;
@@ -16,6 +16,13 @@ struct PlayerPose {
     bool grounded;
     float digBlend;
     float digPhase;
+    int team;
+    float animTime;
+    float shootBlend;
+    bool ragdoll;
+    float ragdollTime;
 };
 
+bool loadPlayerModels();
 unsigned buildPlayerMesh(const PlayerPose& pose, Vertex* out, unsigned capacity);
+bool playerRightHand(const PlayerPose& pose, float& x, float& y, float& z);
