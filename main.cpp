@@ -283,7 +283,7 @@ float4 PSMain(VSOut input) : SV_Target {
         return float4(input.color, sunPad);
     }
     if (sky > 1.5) {
-        return float4(input.color, 1.0);
+        return float4(input.color, alpha);
     }
     if (sky > 0.5) {
         float3 dir = normalize(input.color);
@@ -3328,10 +3328,34 @@ void GameWindow::hurtPlayer(float amount) {
         return;
     }
     m_health -= amount;
+    m_hurtAge = 0.0f;
     if (m_health <= 0.0f) {
         m_health = 0.0f;
         enterDeath();
     }
+}
+
+float GameWindow::hurtOverlayAlpha() const {
+    if (m_health >= 100.0f) {
+        return 0.0f;
+    }
+    float intensity = 0.30f + 0.70f * ((100.0f - m_health) / 100.0f);
+    if (intensity > 1.0f) {
+        intensity = 1.0f;
+    }
+    if (m_health < 30.0f) {
+        return intensity;
+    }
+    float fade = 2.0f;
+    if (m_health < 70.0f) {
+        fade = 3.0f;
+    } else if (m_health >= 99.0f) {
+        fade = 0.45f;
+    }
+    if (m_hurtAge >= fade) {
+        return 0.0f;
+    }
+    return intensity * (1.0f - m_hurtAge / fade);
 }
 
 void GameWindow::enterDeath() {
@@ -3446,6 +3470,7 @@ void GameWindow::respawnPlayer() {
     const bool wasDead = m_dead;
     placeAtTeamSpawn();
     m_health = 100.0f;
+    m_hurtAge = 1000.0f;
     m_dead = false;
     m_canRevive = false;
     m_lastHitHead = false;
@@ -3826,6 +3851,7 @@ void GameWindow::reviveLocal() {
     m_dead = false;
     m_canRevive = false;
     m_health = 50.0f;
+    m_hurtAge = 0.0f;
     m_deathTime = 0.0f;
     m_legSlow = 0.0f;
     sendReviveState();
@@ -5885,6 +5911,64 @@ void GameWindow::writeGas() {
     }
 }
 
+void GameWindow::writeHurtBlood() {
+    std::vector<Vertex> verts(kHudVertexCapacity);
+    unsigned count = 0;
+    const float width = static_cast<float>(m_clientW);
+    const float height = static_cast<float>(m_clientH);
+    auto ndcX = [&](float px) { return px / width * 2.0f - 1.0f; };
+    auto ndcY = [&](float py) { return 1.0f - py / height * 2.0f; };
+    auto quad = [&](float x, float y, float w, float h, float r, float g, float b) {
+        if (count + 6 > kHudVertexCapacity || w <= 0.0f || h <= 0.0f) {
+            return;
+        }
+        const float x0 = ndcX(x);
+        const float y0 = ndcY(y);
+        const float x1 = ndcX(x + w);
+        const float y1 = ndcY(y + h);
+        verts[count++] = {x0, y0, 0, r, g, b};
+        verts[count++] = {x1, y0, 0, r, g, b};
+        verts[count++] = {x1, y1, 0, r, g, b};
+        verts[count++] = {x0, y0, 0, r, g, b};
+        verts[count++] = {x1, y1, 0, r, g, b};
+        verts[count++] = {x0, y1, 0, r, g, b};
+    };
+
+    const float edge = 28.0f + (100.0f - m_health) * 0.55f;
+    quad(0.0f, 0.0f, width, edge, 0.42f, 0.02f, 0.02f);
+    quad(0.0f, height - edge, width, edge, 0.38f, 0.01f, 0.02f);
+    quad(0.0f, 0.0f, edge, height, 0.40f, 0.02f, 0.02f);
+    quad(width - edge, 0.0f, edge, height, 0.40f, 0.02f, 0.02f);
+    quad(0.0f, 0.0f, width, edge * 0.45f, 0.62f, 0.04f, 0.03f);
+    quad(0.0f, height - edge * 0.45f, width, edge * 0.45f, 0.58f, 0.03f, 0.03f);
+    quad(0.0f, 0.0f, edge * 0.45f, height, 0.60f, 0.04f, 0.03f);
+    quad(width - edge * 0.45f, 0.0f, edge * 0.45f, height, 0.60f, 0.04f, 0.03f);
+
+    for (int i = 0; i < 18; ++i) {
+        const float t = static_cast<float>(i) / 17.0f;
+        const float dripW = 10.0f + static_cast<float>((i * 17) % 16);
+        const float dripH = 18.0f + static_cast<float>((i * 29) % 46);
+        const float x = 8.0f + t * (width - 24.0f);
+        quad(x, 0.0f, dripW, dripH, 0.55f, 0.03f, 0.03f);
+        quad(x + 3.0f, height - dripH * 0.7f, dripW * 0.7f, dripH * 0.7f, 0.48f, 0.02f, 0.02f);
+    }
+    for (int i = 0; i < 12; ++i) {
+        const float t = static_cast<float>(i) / 11.0f;
+        const float blobW = 16.0f + static_cast<float>((i * 13) % 22);
+        const float blobH = 22.0f + static_cast<float>((i * 19) % 36);
+        const float y = 10.0f + t * (height - 40.0f);
+        quad(0.0f, y, blobW, blobH, 0.52f, 0.03f, 0.03f);
+        quad(width - blobW, y + 6.0f, blobW, blobH, 0.50f, 0.02f, 0.03f);
+    }
+
+    m_hudCount = count;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (count > 0 && SUCCEEDED(m_context->Map(m_hudVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
+        m_context->Unmap(m_hudVB.Get(), 0);
+    }
+}
+
 void GameWindow::writeHud() {
     std::vector<Vertex> verts(kHudVertexCapacity);
     unsigned count = 0;
@@ -6917,7 +7001,22 @@ void GameWindow::render() {
     }
 
     if (m_screen == GameScreen::Playing) {
+        m_hurtAge += dt;
+        const float bloodAlpha = hurtOverlayAlpha();
+        if (bloodAlpha > 0.01f) {
+            writeHurtBlood();
+            frame.alpha = bloodAlpha;
+            upload(2.0f);
+            const float blendFactor[4] = {0, 0, 0, 0};
+            m_context->OMSetBlendState(m_blend.Get(), blendFactor, 0xffffffff);
+            m_context->OMSetDepthStencilState(m_depthOff.Get(), 0);
+            m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_context->IASetVertexBuffers(0, 1, m_hudVB.GetAddressOf(), &stride, &offset);
+            m_context->Draw(m_hudCount, 0);
+            m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        }
         writeHud();
+        frame.alpha = 1.0f;
         upload(2.0f);
     } else {
         m_hudCount = 0;

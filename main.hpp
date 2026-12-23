@@ -288,6 +288,8 @@ private:
     void localListenText(wchar_t* out, std::size_t chars) const;
     void updateDig(float dt);
     void hurtPlayer(float amount);
+    float hurtOverlayAlpha() const;
+    void writeHurtBlood();
     void enterDeath();
     void respawnPlayer();
     void updateDeath(float dt, bool focused);
@@ -714,6 +716,7 @@ private:
     float m_digY = 0.0f;
     float m_digZ = 0.0f;
     float m_health = 100.0f;
+    float m_hurtAge = 1000.0f;
     bool m_dead = false;
     float m_deathTime = 0.0f;
     bool m_autoRespawn = false;
