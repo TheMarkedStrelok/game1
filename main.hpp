@@ -686,6 +686,7 @@ private:
     float m_birdsGain = 0.0f;
     bool m_devUnlocked = false;
     bool m_updateLocked = false;
+    bool m_updateChecking = false;
     bool m_updateBusy = false;
     bool m_wallhack = false;
     wchar_t m_updateStatus[192] = L"Checking GitHub for file updates...";

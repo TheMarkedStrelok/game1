@@ -834,6 +834,10 @@ int GameWindow::run(int showCommand) {
     setFullscreen(true);
     SetMenu(m_hwnd, nullptr);
     syncMenuCursor();
+    m_updateChecking = true;
+    m_updateLocked = true;
+    wcscpy_s(m_updateStatus, L"Checking GitHub for file updates...");
+    render();
     checkRepoFiles();
 
     MSG msg{};
@@ -958,6 +962,9 @@ LRESULT GameWindow::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_LBUTTONDOWN:
+        if (m_updateChecking) {
+            return 0;
+        }
         if (m_updateLocked) {
             openUpdateLock();
             return 0;
@@ -10019,8 +10026,10 @@ void GameWindow::releaseUiText() {
 }
 
 void GameWindow::enterMatch() {
-    if (m_updateLocked) {
-        openUpdateLock();
+    if (m_updateChecking || m_updateLocked) {
+        if (m_updateLocked && !m_updateChecking) {
+            openUpdateLock();
+        }
         return;
     }
     m_screen = GameScreen::Playing;
@@ -10056,10 +10065,10 @@ void GameWindow::updateFrontEnd(float dt) {
     m_menuTime += dt;
     const bool focused = GetForegroundWindow() == m_hwnd;
     const bool esc = focused && keyDown(VK_ESCAPE);
-    if (m_updateLocked) {
+    if (m_updateChecking || m_updateLocked) {
         m_escHeld = esc;
         m_zeroHeld = focused && keyDown('0');
-        if (m_updateHwnd && !IsWindowVisible(m_updateHwnd)) {
+        if (m_updateLocked && !m_updateChecking && m_updateHwnd && !IsWindowVisible(m_updateHwnd)) {
             openUpdateLock();
         }
         return;
@@ -10106,6 +10115,9 @@ void GameWindow::updateFrontEnd(float dt) {
 }
 
 void GameWindow::clickFrontEnd(int x, int y) {
+    if (m_updateChecking) {
+        return;
+    }
     if (m_updateLocked) {
         openUpdateLock();
         return;
@@ -10260,7 +10272,11 @@ void GameWindow::drawUiText() {
         m_uiBrush->SetColor(D2D1::ColorF(r, g, b, 1.0f));
         m_d2dTarget->DrawTextW(text, static_cast<UINT32>(wcslen(text)), format, D2D1::RectF(x, y, x + w, y + h), m_uiBrush.Get());
     };
-    if (m_updateLocked) {
+    if (m_updateChecking) {
+        fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.72f);
+        label(L"Checking GitHub", 0.0f, height * 0.28f, width, 70.0f, m_titleFormat.Get(), 0.98f, 0.86f, 0.28f);
+        label(m_updateStatus, width * 0.5f - 420.0f, height * 0.40f, 840.0f, 70.0f, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
+    } else if (m_updateLocked) {
         fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.72f);
         label(L"Update required", 0.0f, height * 0.28f, width, 70.0f, m_titleFormat.Get(), 0.98f, 0.86f, 0.28f);
         label(m_updateStatus, width * 0.5f - 420.0f, height * 0.40f, 840.0f, 70.0f, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
@@ -10438,13 +10454,17 @@ LRESULT GameWindow::handleDevMenu(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void GameWindow::checkRepoFiles() {
-    m_updateLocked = false;
+    m_updateChecking = true;
+    m_updateLocked = true;
     g_repoFiles.clear();
     g_repoMismatch.clear();
     wcscpy_s(m_updateStatus, L"Checking GitHub for file updates...");
     std::string json;
-    const wchar_t* headers = L"User-Agent: CounterNigger3\r\nAccept: application/vnd.github+json\r\n";
-    if (!httpsGet(L"api.github.com", L"/repos/TheMarkedStrelok/game1/git/trees/main?recursive=1", headers, json) || !parseRepoTree(json, g_repoFiles)) {
+    wchar_t treePath[160] = {};
+    swprintf_s(treePath, L"/repos/TheMarkedStrelok/game1/git/trees/main?recursive=1&t=%llu", static_cast<unsigned long long>(GetTickCount64()));
+    const wchar_t* headers = L"User-Agent: CounterNigger3\r\nAccept: application/vnd.github+json\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n";
+    if (!httpsGet(L"api.github.com", treePath, headers, json) || !parseRepoTree(json, g_repoFiles)) {
+        m_updateChecking = false;
         m_updateLocked = true;
         wcscpy_s(m_updateStatus, L"Could not compare files with GitHub. Update or enter the dev code.");
         openUpdateLock();
@@ -10469,10 +10489,16 @@ void GameWindow::checkRepoFiles() {
             g_repoMismatch.push_back(file);
         }
     }
+    m_updateChecking = false;
     if (!g_repoMismatch.empty()) {
         m_updateLocked = true;
         swprintf_s(m_updateStatus, L"Game files do not match GitHub. %u file(s) need an update.", static_cast<unsigned>(g_repoMismatch.size()));
         openUpdateLock();
+        return;
+    }
+    m_updateLocked = false;
+    if (m_updateHwnd) {
+        ShowWindow(m_updateHwnd, SW_HIDE);
     }
 }
 
