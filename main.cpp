@@ -3465,19 +3465,22 @@ bool GameWindow::idIsTeammate(int id) const {
     return false;
 }
 
-int GameWindow::teamCount(int team) const {
-    int count = m_team == team ? 1 : 0;
+int GameWindow::teamCount(int team, int skipId) const {
+    int count = (m_team == team && m_playerId != skipId) ? 1 : 0;
     for (int i = 0; i < kMaxRemotes; ++i) {
-        if (m_remoteLive[i] && m_remoteTeam[i] == team) {
+        if (m_remoteLive[i] && m_remoteId[i] != skipId && m_remoteTeam[i] == team) {
             ++count;
         }
     }
     return count;
 }
 
-int GameWindow::chooseTeam() const {
-    const int blue = teamCount(kTeamBlue);
-    const int red = teamCount(kTeamRed);
+int GameWindow::chooseTeam(int skipId) const {
+    const int blue = teamCount(kTeamBlue, skipId);
+    const int red = teamCount(kTeamRed, skipId);
+    if (blue == 0 && red == 0) {
+        return kTeamBlue;
+    }
     if (blue >= kTeamMax && red >= kTeamMax) {
         return -1;
     }
@@ -3487,7 +3490,36 @@ int GameWindow::chooseTeam() const {
     if (red >= kTeamMax) {
         return kTeamBlue;
     }
-    return blue <= red ? kTeamBlue : kTeamRed;
+    if (blue < red) {
+        return kTeamBlue;
+    }
+    if (red < blue) {
+        return kTeamRed;
+    }
+    return kTeamBlue;
+}
+
+void GameWindow::setLocalTeam(int team) {
+    if (team != kTeamBlue && team != kTeamRed) {
+        return;
+    }
+    if (m_team != team) {
+        m_team = team;
+        respawnPlayer();
+    }
+    char line[64];
+    sprintf_s(line, "T %d %d\n", m_playerId, m_team);
+    sendNetLine(line);
+    refreshDevTeamButton();
+}
+
+void GameWindow::refreshDevTeamButton() {
+    if (!m_devMenuHwnd) {
+        return;
+    }
+    SetWindowTextW(
+        GetDlgItem(m_devMenuHwnd, kDevSwitchTeamCommand),
+        m_team == kTeamRed ? L"Change Team (Red)" : L"Change Team (Blue)");
 }
 
 void GameWindow::sendScores() {
@@ -8860,7 +8892,7 @@ void GameWindow::handleNetLine(int slot, const char* line) {
             m_remoteId[remote] = id;
             m_remoteLive[remote] = true;
             if (m_hosting && m_remoteTeam[remote] < 0) {
-                const int assigned = chooseTeam();
+                const int assigned = chooseTeam(id);
                 if (assigned < 0) {
                     closesocket(m_sockets[slot]);
                     m_sockets[slot] = INVALID_SOCKET;
@@ -8943,7 +8975,7 @@ void GameWindow::handleNetLine(int slot, const char* line) {
             m_remoteLive[remote] = true;
             m_remotePose[remote] = true;
             if (m_hosting && m_remoteTeam[remote] < 0) {
-                const int assigned = chooseTeam();
+                const int assigned = chooseTeam(id);
                 if (assigned >= 0) {
                     m_remoteTeam[remote] = assigned;
                     char teamLine[64];
@@ -9844,6 +9876,7 @@ void GameWindow::syncDevMenu() {
     CheckMenuItem(dev, kDevTeamBlueCommand, m_dummyTeam == kTeamBlue ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(dev, kDevTeamRedCommand, m_dummyTeam == kTeamRed ? MF_CHECKED : MF_UNCHECKED);
     EnableMenuItem(dev, kDevUnlockCommand, m_devUnlocked ? MF_GRAYED : MF_ENABLED);
+    refreshDevTeamButton();
 }
 
 bool GameWindow::requireDev(UINT command) {
@@ -9892,6 +9925,10 @@ void GameWindow::runDevCommand(UINT command) {
     }
     if (command == kDevRestartCommand) {
         restartMatch();
+        return;
+    }
+    if (command == kDevSwitchTeamCommand) {
+        setLocalTeam(m_team == kTeamRed ? kTeamBlue : kTeamRed);
         return;
     }
     if (command == kDevWeatherClearCommand || command == kDevWeatherFogCommand || command == kDevWeatherRainCommand) {
@@ -10535,6 +10572,7 @@ void GameWindow::openDevMenu() {
         ShowWindow(m_devMenuHwnd, SW_SHOW);
         SetForegroundWindow(m_devMenuHwnd);
         refreshDevPlayers();
+        refreshDevTeamButton();
         syncMenuCursor();
         return;
     }
@@ -10555,7 +10593,7 @@ void GameWindow::openDevMenu() {
     CreateWindowExW(
         WS_EX_APPWINDOW, L"Project1DevMenu", L"Dev",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        game.left + 64, game.top + 80, 300, 780,
+        game.left + 64, game.top + 80, 300, 820,
         m_hwnd, nullptr, m_instance, this);
     if (m_devMenuHwnd) {
         ShowWindow(m_devMenuHwnd, SW_SHOW);
@@ -10601,7 +10639,9 @@ LRESULT GameWindow::handleDevMenu(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateWindowExW(0, L"BUTTON", L"Weather Clear", WS_CHILD | WS_VISIBLE, 16, 604, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevWeatherClearCommand)), m_instance, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Weather Fog", WS_CHILD | WS_VISIBLE, 16, 640, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevWeatherFogCommand)), m_instance, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Weather Rain", WS_CHILD | WS_VISIBLE, 16, 676, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevWeatherRainCommand)), m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Change Team (Blue)", WS_CHILD | WS_VISIBLE, 16, 712, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevSwitchTeamCommand)), m_instance, nullptr);
         refreshDevPlayers();
+        refreshDevTeamButton();
         return 0;
     case WM_COMMAND:
         runDevCommand(LOWORD(wp));
