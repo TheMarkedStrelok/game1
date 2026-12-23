@@ -14,6 +14,7 @@
 #include <oleauto.h>
 #include <psapi.h>
 #include <shellapi.h>
+#include <wincrypt.h>
 #include <winhttp.h>
 
 #include <DirectXMath.h>
@@ -7573,11 +7574,13 @@ bool httpExchange(const wchar_t* host, INTERNET_PORT port, const wchar_t* path, 
 
 struct RepoFile {
     std::string path;
+    std::string sha;
     unsigned long long size = 0;
 };
 
 std::vector<RepoFile> g_repoFiles;
 std::vector<RepoFile> g_repoMismatch;
+std::vector<std::string> g_repoExtra;
 
 void pumpUi() {
     MSG msg{};
@@ -7725,6 +7728,7 @@ bool parseRepoTree(const std::string& json, std::vector<RepoFile>& files) {
                 RepoFile file;
                 file.path = json.substr(pathStart, pathEnd - pathStart);
                 file.size = _strtoui64(json.c_str() + digits, nullptr, 10);
+                jsonStringAfter(json, pathEnd, "sha", file.sha, limit);
                 files.push_back(file);
             }
         }
@@ -7742,37 +7746,138 @@ bool localFileSize(const wchar_t* path, unsigned long long& size) {
     return true;
 }
 
-bool localFileMatchesRepo(const wchar_t* path, unsigned long long repoSize) {
-    unsigned long long size = 0;
-    if (!localFileSize(path, size)) {
-        return false;
-    }
-    if (size == repoSize) {
-        return true;
-    }
+bool readWholeFile(const wchar_t* path, std::string& data) {
+    data.clear();
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         return false;
     }
-    unsigned long long lfSize = 0;
-    bool binary = false;
-    char buffer[8192];
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 64ll * 1024ll * 1024ll) {
+        CloseHandle(file);
+        return false;
+    }
+    data.resize(static_cast<std::size_t>(size.QuadPart));
     DWORD read = 0;
-    while (ReadFile(file, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
-        for (DWORD i = 0; i < read; ++i) {
-            if (buffer[i] == '\0') {
-                binary = true;
-            }
-            if (buffer[i] != '\r') {
-                ++lfSize;
-            }
-        }
-        if (binary) {
+    const BOOL ok = data.empty() || ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr);
+    CloseHandle(file);
+    return ok && read == data.size();
+}
+
+bool gitBlobSha(const std::string& data, std::string& sha) {
+    sha.clear();
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+        return false;
+    }
+    if (!CryptCreateHash(provider, CALG_SHA1, 0, 0, &hash)) {
+        CryptReleaseContext(provider, 0);
+        return false;
+    }
+    char header[64] = {};
+    const int headerLen = sprintf_s(header, "blob %zu", data.size());
+    BOOL ok = headerLen > 0 && CryptHashData(hash, reinterpret_cast<const BYTE*>(header), static_cast<DWORD>(headerLen + 1), 0);
+    if (ok && !data.empty()) {
+        ok = CryptHashData(hash, reinterpret_cast<const BYTE*>(data.data()), static_cast<DWORD>(data.size()), 0);
+    }
+    BYTE digest[20] = {};
+    DWORD digestLen = 20;
+    if (ok) {
+        ok = CryptGetHashParam(hash, HP_HASHVAL, digest, &digestLen, 0);
+    }
+    CryptDestroyHash(hash);
+    CryptReleaseContext(provider, 0);
+    if (!ok || digestLen != 20) {
+        return false;
+    }
+    char hex[41] = {};
+    for (DWORD i = 0; i < digestLen; ++i) {
+        sprintf_s(hex + i * 2, 3, "%02x", digest[i]);
+    }
+    sha = hex;
+    return true;
+}
+
+bool localFileMatchesRepo(const wchar_t* path, const RepoFile& repo) {
+    std::string data;
+    if (!readWholeFile(path, data)) {
+        return false;
+    }
+    std::string sha;
+    if (gitBlobSha(data, sha) && _stricmp(sha.c_str(), repo.sha.c_str()) == 0) {
+        return true;
+    }
+    bool binary = false;
+    std::string lf;
+    lf.reserve(data.size());
+    for (unsigned char ch : data) {
+        if (ch == 0) {
+            binary = true;
             break;
         }
+        if (ch != '\r') {
+            lf.push_back(static_cast<char>(ch));
+        }
     }
-    CloseHandle(file);
-    return !binary && lfSize == repoSize;
+    return !binary && gitBlobSha(lf, sha) && _stricmp(sha.c_str(), repo.sha.c_str()) == 0;
+}
+
+bool allowedLocalFile(const std::string& path) {
+    return _stricmp(path.c_str(), "settings.ini") == 0 ||
+           _stricmp(path.c_str(), "apply_update.cmd") == 0 ||
+           _stricmp(path.c_str(), "game.exe.pending") == 0;
+}
+
+bool repoHasPath(const std::string& path) {
+    for (const RepoFile& file : g_repoFiles) {
+        if (_stricmp(file.path.c_str(), path.c_str()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void collectLocalFiles(const wchar_t* root, const wchar_t* relative, std::vector<std::string>& files) {
+    wchar_t search[MAX_PATH] = {};
+    if (relative[0] != L'\0') {
+        swprintf_s(search, L"%s%s\\*", root, relative);
+    } else {
+        swprintf_s(search, L"%s*", root);
+    }
+    WIN32_FIND_DATAW found{};
+    HANDLE find = FindFirstFileW(search, &found);
+    if (find == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        if (wcscmp(found.cFileName, L".") == 0 || wcscmp(found.cFileName, L"..") == 0) {
+            continue;
+        }
+        wchar_t child[MAX_PATH] = {};
+        if (relative[0] != L'\0') {
+            swprintf_s(child, L"%s\\%s", relative, found.cFileName);
+        } else {
+            wcsncpy_s(child, found.cFileName, _TRUNCATE);
+        }
+        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (_wcsicmp(found.cFileName, L".git") == 0) {
+                continue;
+            }
+            collectLocalFiles(root, child, files);
+            continue;
+        }
+        char utf8[MAX_PATH] = {};
+        WideCharToMultiByte(CP_UTF8, 0, child, -1, utf8, MAX_PATH, nullptr, nullptr);
+        std::string path = utf8;
+        for (char& ch : path) {
+            if (ch == '\\') {
+                ch = '/';
+            }
+        }
+        files.push_back(path);
+    } while (FindNextFileW(find, &found));
+    FindClose(find);
 }
 
 bool ensureParentDir(const wchar_t* filePath) {
@@ -10280,7 +10385,7 @@ void GameWindow::drawUiText() {
         fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.72f);
         label(L"Update required", 0.0f, height * 0.28f, width, 70.0f, m_titleFormat.Get(), 0.98f, 0.86f, 0.28f);
         label(m_updateStatus, width * 0.5f - 420.0f, height * 0.40f, 840.0f, 70.0f, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
-        label(L"Update the files, or enter the dev code.", 0.0f, height * 0.52f, width, 40.0f, m_menuFormat.Get(), 0.90f, 0.90f, 0.86f);
+        label(L"Unauthorized changes must be updated, or enter the dev code.", 0.0f, height * 0.52f, width, 40.0f, m_menuFormat.Get(), 0.90f, 0.90f, 0.86f);
     } else if (m_screen == GameScreen::Menu) {
         fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.38f);
         label(L"Counter Nigger 3", 0.0f, height * 0.18f, width, 80.0f, m_titleFormat.Get(), 0.98f, 0.92f, 0.78f);
@@ -10458,6 +10563,7 @@ void GameWindow::checkRepoFiles() {
     m_updateLocked = true;
     g_repoFiles.clear();
     g_repoMismatch.clear();
+    g_repoExtra.clear();
     wcscpy_s(m_updateStatus, L"Checking GitHub for file updates...");
     std::string json;
     wchar_t treePath[160] = {};
@@ -10485,14 +10591,27 @@ void GameWindow::checkRepoFiles() {
         }
         wchar_t local[MAX_PATH] = {};
         swprintf_s(local, L"%s%s", root, relative);
-        if (!localFileMatchesRepo(local, file.size)) {
+        if (!localFileMatchesRepo(local, file)) {
             g_repoMismatch.push_back(file);
         }
     }
+    std::vector<std::string> localFiles;
+    collectLocalFiles(root, L"", localFiles);
+    g_repoExtra.clear();
+    for (const std::string& path : localFiles) {
+        if (allowedLocalFile(path) || repoHasPath(path)) {
+            continue;
+        }
+        g_repoExtra.push_back(path);
+    }
     m_updateChecking = false;
-    if (!g_repoMismatch.empty()) {
+    if (!g_repoMismatch.empty() || !g_repoExtra.empty()) {
         m_updateLocked = true;
-        swprintf_s(m_updateStatus, L"Game files do not match GitHub. %u file(s) need an update.", static_cast<unsigned>(g_repoMismatch.size()));
+        swprintf_s(
+            m_updateStatus,
+            L"Unauthorized file changes detected. %u changed or missing, %u extra. Update to continue.",
+            static_cast<unsigned>(g_repoMismatch.size()),
+            static_cast<unsigned>(g_repoExtra.size()));
         openUpdateLock();
         return;
     }
@@ -10550,7 +10669,7 @@ void GameWindow::applyRepoUpdate() {
         EnableWindow(GetDlgItem(m_updateHwnd, 7201), FALSE);
         EnableWindow(GetDlgItem(m_updateHwnd, 7202), FALSE);
     }
-    if (g_repoMismatch.empty()) {
+    if (g_repoMismatch.empty() && g_repoExtra.empty()) {
         checkRepoFiles();
         if (!m_updateLocked) {
             m_updateBusy = false;
@@ -10598,6 +10717,23 @@ void GameWindow::applyRepoUpdate() {
         if (!writeBinaryFile(dest, data)) {
             ok = false;
             break;
+        }
+    }
+    if (ok) {
+        for (const std::string& path : g_repoExtra) {
+            wchar_t relative[MAX_PATH] = {};
+            utf8ToWide(path, relative, MAX_PATH);
+            for (wchar_t* cursor = relative; *cursor; ++cursor) {
+                if (*cursor == L'/') {
+                    *cursor = L'\\';
+                }
+            }
+            wchar_t dest[MAX_PATH] = {};
+            swprintf_s(dest, L"%s%s", root, relative);
+            if (!DeleteFileW(dest) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+                ok = false;
+                break;
+            }
         }
     }
     m_updateBusy = false;
@@ -10669,7 +10805,7 @@ LRESULT CALLBACK GameWindow::updateLockProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
 LRESULT GameWindow::handleUpdateLock(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
-        CreateWindowExW(0, L"STATIC", L"Game files do not match GitHub. Update to continue.", WS_CHILD | WS_VISIBLE, 16, 16, 410, 36, hwnd, nullptr, m_instance, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Unauthorized file changes detected. Update to continue.", WS_CHILD | WS_VISIBLE, 16, 16, 410, 36, hwnd, nullptr, m_instance, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Update", WS_CHILD | WS_VISIBLE, 16, 60, 120, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7201)), m_instance, nullptr);
         CreateWindowExW(0, L"STATIC", L"Dev code", WS_CHILD | WS_VISIBLE, 16, 112, 80, 20, hwnd, nullptr, m_instance, nullptr);
         CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL, 100, 108, 220, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7204)), m_instance, nullptr);
