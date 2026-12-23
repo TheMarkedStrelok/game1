@@ -253,6 +253,7 @@ HMENU makeMenu() {
 
 GameWindow::~GameWindow() {
     stopNetwork();
+    releaseFirewallSocket();
     if (m_winsock) {
         WSACleanup();
         m_winsock = false;
@@ -368,10 +369,6 @@ bool GameWindow::create(HINSTANCE instance) {
         instance,
         this);
 
-    if (m_hwnd && m_fullscreen) {
-        m_fullscreen = false;
-        setFullscreen(true);
-    }
     startNetwork();
     return m_hwnd != nullptr;
 }
@@ -379,6 +376,11 @@ bool GameWindow::create(HINSTANCE instance) {
 int GameWindow::run(int showCommand) {
     ShowWindow(m_hwnd, showCommand);
     UpdateWindow(m_hwnd);
+    requestFirewallAccess();
+    if (m_fullscreen) {
+        m_fullscreen = false;
+        setFullscreen(true);
+    }
 
     MSG msg{};
     for (;;) {
@@ -2740,6 +2742,43 @@ void GameWindow::startNetwork() {
     m_winsock = WSAStartup(MAKEWORD(2, 2), &data) == 0;
 }
 
+void GameWindow::releaseFirewallSocket() {
+    if (m_firewallSocket != INVALID_SOCKET) {
+        closesocket(m_firewallSocket);
+        m_firewallSocket = INVALID_SOCKET;
+    }
+}
+
+void GameWindow::requestFirewallAccess() {
+    startNetwork();
+    if (!m_winsock || m_firewallSocket != INVALID_SOCKET) {
+        return;
+    }
+
+    m_firewallSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (m_firewallSocket == INVALID_SOCKET) {
+        return;
+    }
+
+    BOOL reuse = TRUE;
+    setsockopt(m_firewallSocket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<u_short>(m_netPort));
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(m_firewallSocket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        addr.sin_port = 0;
+        if (bind(m_firewallSocket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            releaseFirewallSocket();
+            return;
+        }
+    }
+    if (listen(m_firewallSocket, 1) != 0) {
+        releaseFirewallSocket();
+    }
+}
+
 void GameWindow::dropRemotes() {
     for (int i = 0; i < 8; ++i) {
         m_remoteLive[i] = false;
@@ -3070,6 +3109,7 @@ void GameWindow::copyShareAddress() {
 
 void GameWindow::hostGame() {
     startNetwork();
+    releaseFirewallSocket();
     stopNetwork();
     m_listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_listenSocket == INVALID_SOCKET) {

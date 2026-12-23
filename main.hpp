@@ -151,6 +151,8 @@ private:
     bool settingsDifferFromFile() const;
     void startNetwork();
     void stopNetwork();
+    void requestFirewallAccess();
+    void releaseFirewallSocket();
     void hostGame();
     void joinGame();
     void openPortForward();
@@ -187,6 +189,7 @@ private:
     char m_localIp[64]{};
     char m_shareAddress[80]{};
     SOCKET m_listenSocket = INVALID_SOCKET;
+    SOCKET m_firewallSocket = INVALID_SOCKET;
     SOCKET m_sockets[4] = {INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET};
     char m_netBuf[4][256]{};
     int m_netLen[4]{};
