@@ -357,6 +357,10 @@ bool keyDown(int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
+bool windowsKeyDown() {
+    return keyDown(VK_LWIN) || keyDown(VK_RWIN);
+}
+
 Microsoft::WRL::ComPtr<ID3D11Buffer> makeStaticVB(ID3D11Device* device, const Vertex* vertices, UINT count) {
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = sizeof(Vertex) * count;
@@ -1034,7 +1038,7 @@ LRESULT GameWindow::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             m_loadoutMouseY = static_cast<short>(HIWORD(lp));
             return 0;
         }
-        if (m_looking || m_mouseLocked) {
+        if ((m_looking || m_mouseLocked) && !windowsKeyHeld() && !m_winKeyMouseFree) {
             POINT cursor{};
             GetCursorPos(&cursor);
             const float dx = static_cast<float>(cursor.x - m_lookCursor.x);
@@ -1053,7 +1057,7 @@ LRESULT GameWindow::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_SETFOCUS:
-        if (m_mouseLocked) {
+        if (m_mouseLocked && !windowsKeyHeld()) {
             setMouseLock(true);
         }
         return 0;
@@ -1740,7 +1744,7 @@ void GameWindow::resize(int width, int height) {
         createUiText();
     }
     syncSizeMenu();
-    if (m_mouseLocked && GetForegroundWindow() == m_hwnd) {
+    if (m_mouseLocked && GetForegroundWindow() == m_hwnd && !windowsKeyHeld()) {
         setMouseLock(true);
     }
 }
@@ -2089,12 +2093,27 @@ void GameWindow::updatePlayer(float dt) {
     }
 }
 
+bool GameWindow::windowsKeyHeld() const {
+    return windowsKeyDown();
+}
+
+void GameWindow::releaseMouseForWindowsKey() {
+    if (m_looking) {
+        m_looking = false;
+        m_aiming = false;
+        ReleaseCapture();
+    }
+    ClipCursor(nullptr);
+    setCursorHidden(false);
+    m_winKeyMouseFree = true;
+}
+
 void GameWindow::setMouseLock(bool locked) {
     m_mouseLocked = locked;
     if (!m_hwnd) {
         return;
     }
-    if (locked) {
+    if (locked && !windowsKeyHeld() && !m_winKeyMouseFree) {
         RECT client{};
         GetClientRect(m_hwnd, &client);
         POINT topLeft{client.left, client.top};
@@ -2157,6 +2176,11 @@ void GameWindow::setCursorHidden(bool hidden) {
 }
 
 void GameWindow::syncMenuCursor() {
+    if (windowsKeyHeld() || m_winKeyMouseFree) {
+        ClipCursor(nullptr);
+        setCursorHidden(false);
+        return;
+    }
     if (menuCursorWanted()) {
         ClipCursor(nullptr);
         setCursorHidden(false);
@@ -6706,6 +6730,16 @@ void GameWindow::render() {
         m_fpsTime = 0.0f;
     }
     updateFrontEnd(dt);
+    if (windowsKeyHeld()) {
+        releaseMouseForWindowsKey();
+    } else if (m_winKeyMouseFree) {
+        m_winKeyMouseFree = false;
+        if (m_mouseLocked && m_hwnd && GetForegroundWindow() == m_hwnd) {
+            setMouseLock(true);
+        } else {
+            syncMenuCursor();
+        }
+    }
     m_sizeLogAge += dt;
     if (m_sizeLogAge >= 8.0f) {
         m_sizeLogAge = 0.0f;
@@ -7099,7 +7133,7 @@ void GameWindow::setFullscreen(bool fullscreen) {
     if (HMENU bar = GetMenu(m_hwnd)) {
         CheckMenuItem(bar, kFullscreenCommand, MF_BYCOMMAND | (m_fullscreen ? MF_CHECKED : MF_UNCHECKED));
     }
-    if (m_mouseLocked) {
+    if (m_mouseLocked && !windowsKeyHeld()) {
         setMouseLock(true);
     }
 }
@@ -7123,7 +7157,7 @@ void GameWindow::applyClientSize(int width, int height) {
         bounds.right - bounds.left,
         bounds.bottom - bounds.top,
         SWP_NOZORDER | SWP_NOACTIVATE);
-    if (m_mouseLocked) {
+    if (m_mouseLocked && !windowsKeyHeld()) {
         setMouseLock(true);
     }
 }
@@ -10216,6 +10250,9 @@ void GameWindow::kickPlayer(int id, const char* reason) {
 void GameWindow::openDevPass() {
     if (m_devPassHwnd) {
         ShowWindow(m_devPassHwnd, SW_SHOW);
+        if (m_updateLocked || m_updateChecking) {
+            SetWindowPos(m_devPassHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
         SetForegroundWindow(m_devPassHwnd);
         syncMenuCursor();
         return;
@@ -10234,13 +10271,18 @@ void GameWindow::openDevPass() {
     }
     RECT game{};
     GetWindowRect(m_hwnd, &game);
+    const DWORD passEx = WS_EX_APPWINDOW | ((m_updateLocked || m_updateChecking) ? WS_EX_TOPMOST : 0);
     CreateWindowExW(
-        WS_EX_APPWINDOW, L"Project1DevPassView", L"Dev",
+        passEx, L"Project1DevPassView", L"Dev",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         game.left + 64, game.top + 88, 360, 160,
         m_hwnd, nullptr, m_instance, this);
     if (m_devPassHwnd) {
         ShowWindow(m_devPassHwnd, SW_SHOW);
+        if (m_updateLocked || m_updateChecking) {
+            SetWindowPos(m_devPassHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        SetForegroundWindow(m_devPassHwnd);
     }
     syncMenuCursor();
 }
@@ -10418,10 +10460,20 @@ void GameWindow::updateFrontEnd(float dt) {
     const bool esc = focused && keyDown(VK_ESCAPE);
     if (m_updateChecking || m_updateLocked) {
         m_escHeld = esc;
-        m_zeroHeld = focused && keyDown('0');
+        const bool zero = keyDown('0');
+        if (zero && !m_zeroHeld) {
+            if (!m_devUnlocked) {
+                m_devPending = kDevMenuCommand;
+                openDevPass();
+            } else {
+                openDevMenu();
+            }
+        }
+        m_zeroHeld = zero;
         if (m_updateLocked && !m_updateChecking && m_updateHwnd && !IsWindowVisible(m_updateHwnd)) {
             openUpdateLock();
         }
+        refreshDevQuitButton();
         return;
     }
     if (esc && !m_escHeld) {
@@ -10714,12 +10766,57 @@ void GameWindow::drawUiText() {
     m_context->PSSetConstantBuffers(0, 1, &constants);
 }
 
+void GameWindow::refreshDevQuitButton() {
+    if (!m_devMenuHwnd) {
+        return;
+    }
+    HWND quit = GetDlgItem(m_devMenuHwnd, kDevQuitCommand);
+    const bool show = m_updateLocked || m_updateChecking || (m_updateHwnd && IsWindowVisible(m_updateHwnd));
+    if (!quit && show) {
+        CreateWindowExW(
+            0, L"BUTTON", L"Quit", WS_CHILD | WS_VISIBLE, 16, 748, 250, 28, m_devMenuHwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevQuitCommand)), m_instance, nullptr);
+        quit = GetDlgItem(m_devMenuHwnd, kDevQuitCommand);
+    }
+    if (quit) {
+        ShowWindow(quit, show ? SW_SHOW : SW_HIDE);
+    }
+}
+
+void GameWindow::quitBothApps() {
+    m_updateLocked = false;
+    m_updateChecking = false;
+    m_updateBusy = false;
+    ClipCursor(nullptr);
+    setCursorHidden(false);
+    HWND update = m_updateHwnd;
+    HWND pass = m_devPassHwnd;
+    HWND game = m_hwnd;
+    m_updateHwnd = nullptr;
+    m_devPassHwnd = nullptr;
+    if (update) {
+        DestroyWindow(update);
+    }
+    if (pass) {
+        DestroyWindow(pass);
+    }
+    if (game) {
+        DestroyWindow(game);
+    } else {
+        PostQuitMessage(0);
+    }
+}
+
 void GameWindow::openDevMenu() {
     if (m_devMenuHwnd) {
         ShowWindow(m_devMenuHwnd, SW_SHOW);
+        if (m_updateLocked || m_updateChecking) {
+            SetWindowPos(m_devMenuHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
         SetForegroundWindow(m_devMenuHwnd);
         refreshDevPlayers();
         refreshDevTeamButton();
+        refreshDevQuitButton();
         syncMenuCursor();
         return;
     }
@@ -10737,13 +10834,19 @@ void GameWindow::openDevMenu() {
     }
     RECT game{};
     GetWindowRect(m_hwnd, &game);
+    const DWORD devEx = WS_EX_APPWINDOW | ((m_updateLocked || m_updateChecking) ? WS_EX_TOPMOST : 0);
     CreateWindowExW(
-        WS_EX_APPWINDOW, L"Project1DevMenu", L"Dev",
+        devEx, L"Project1DevMenu", L"Dev",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        game.left + 64, game.top + 80, 300, 820,
+        game.left + 64, game.top + 80, 300, 860,
         m_hwnd, nullptr, m_instance, this);
     if (m_devMenuHwnd) {
         ShowWindow(m_devMenuHwnd, SW_SHOW);
+        if (m_updateLocked || m_updateChecking) {
+            SetWindowPos(m_devMenuHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        SetForegroundWindow(m_devMenuHwnd);
+        refreshDevQuitButton();
     }
     syncMenuCursor();
 }
@@ -10789,8 +10892,13 @@ LRESULT GameWindow::handleDevMenu(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateWindowExW(0, L"BUTTON", L"Change Team (Blue)", WS_CHILD | WS_VISIBLE, 16, 712, 250, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDevSwitchTeamCommand)), m_instance, nullptr);
         refreshDevPlayers();
         refreshDevTeamButton();
+        refreshDevQuitButton();
         return 0;
     case WM_COMMAND:
+        if (LOWORD(wp) == kDevQuitCommand) {
+            quitBothApps();
+            return 0;
+        }
         runDevCommand(LOWORD(wp));
         return 0;
     case WM_CLOSE:
@@ -10875,6 +10983,7 @@ void GameWindow::checkRepoFiles() {
     if (m_updateHwnd) {
         ShowWindow(m_updateHwnd, SW_HIDE);
     }
+    refreshDevQuitButton();
 }
 
 void GameWindow::checkLocalSizeLog() {
@@ -10932,6 +11041,7 @@ void GameWindow::openUpdateLock() {
         ShowWindow(m_updateHwnd, SW_SHOW);
         SetForegroundWindow(m_updateHwnd);
         SetWindowTextW(GetDlgItem(m_updateHwnd, 7203), m_updateStatus);
+        refreshDevQuitButton();
         syncMenuCursor();
         return;
     }
@@ -10958,6 +11068,7 @@ void GameWindow::openUpdateLock() {
         ShowWindow(m_updateHwnd, SW_SHOW);
         SetForegroundWindow(m_updateHwnd);
     }
+    refreshDevQuitButton();
     syncMenuCursor();
 }
 
@@ -11127,6 +11238,7 @@ LRESULT GameWindow::handleUpdateLock(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 m_updateLocked = false;
                 SetWindowTextW(GetDlgItem(hwnd, 7204), L"");
                 ShowWindow(hwnd, SW_HIDE);
+                refreshDevQuitButton();
                 syncMenuCursor();
             } else {
                 SetWindowTextW(GetDlgItem(hwnd, 7203), L"Wrong dev code.");

@@ -95,6 +95,7 @@ constexpr UINT kDevWeatherClearCommand = 2022;
 constexpr UINT kDevWeatherFogCommand = 2023;
 constexpr UINT kDevWeatherRainCommand = 2024;
 constexpr UINT kDevSwitchTeamCommand = 2025;
+constexpr UINT kDevQuitCommand = 2026;
 inline constexpr int kWeatherClear = 0;
 inline constexpr int kWeatherFog = 1;
 inline constexpr int kWeatherRain = 2;
@@ -185,6 +186,10 @@ private:
     void openUpdateLock();
     void applyRepoUpdate();
     void restartAfterUpdate();
+    void refreshDevQuitButton();
+    void quitBothApps();
+    bool windowsKeyHeld() const;
+    void releaseMouseForWindowsKey();
     bool frontEndOpen() const;
     bool createShaders();
     bool createScene();
@@ -624,6 +629,7 @@ private:
     bool m_lockChordHeld = false;
     bool m_cursorHidden = false;
     bool m_menuLoop = false;
+    bool m_winKeyMouseFree = false;
     POINT m_lookCursor{};
     UINT m_skyCount = 0;
     UINT m_floorIndexCount = 0;
