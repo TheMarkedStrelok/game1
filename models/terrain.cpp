@@ -146,11 +146,16 @@ struct SceneryProp {
     float yaw;
     float hx;
     float hz;
+    float restY;
+    float fall;
+    float fallVel;
     int kind;
+    bool falling;
 };
 
 std::vector<SceneryProp> g_props;
 int g_weather = 0;
+bool g_sceneryDirty = false;
 
 void sceneryReset();
 
@@ -375,6 +380,33 @@ void addBox(Vertex* vertices, unsigned capacity, unsigned& count, float x, float
         const int* q = faces[f];
         pushTri(vertices, capacity, count, p[q[0]][0], p[q[0]][1], p[q[0]][2], p[q[1]][0], p[q[1]][1], p[q[1]][2], p[q[2]][0], p[q[2]][1], p[q[2]][2], r, g, b);
         pushTri(vertices, capacity, count, p[q[0]][0], p[q[0]][1], p[q[0]][2], p[q[2]][0], p[q[2]][1], p[q[2]][2], p[q[3]][0], p[q[3]][1], p[q[3]][2], r, g, b);
+    }
+}
+
+void fallTreePoint(const SceneryProp& prop, float& x, float& y, float& z) {
+    if (prop.fall <= 0.0f) {
+        return;
+    }
+    const float angle = prop.fall * 1.45f;
+    const float cs = std::cos(angle);
+    const float sn = std::sin(angle);
+    const float dirX = std::cos(prop.yaw);
+    const float dirZ = std::sin(prop.yaw);
+    const float lx = x - prop.x;
+    const float ly = y - prop.y;
+    const float lz = z - prop.z;
+    const float along = lx * dirX + lz * dirZ;
+    const float side = -lx * dirZ + lz * dirX;
+    const float fallenAlong = along * cs + ly * sn;
+    const float fallenY = -along * sn + ly * cs;
+    x = prop.x + dirX * fallenAlong - dirZ * side;
+    y = prop.y + fallenY;
+    z = prop.z + dirZ * fallenAlong + dirX * side;
+}
+
+void transformTreeVerts(Vertex* vertices, unsigned start, unsigned count, const SceneryProp& prop) {
+    for (unsigned i = start; i < count; ++i) {
+        fallTreePoint(prop, vertices[i].x, vertices[i].y, vertices[i].z);
     }
 }
 
@@ -750,6 +782,7 @@ bool buildingCellLive(int building, int ix, int iy, int iz) {
 void sceneryReset() {
     buildingReset();
     g_props.clear();
+    g_sceneryDirty = false;
     for (int gz = -18; gz <= 18; ++gz) {
         for (int gx = -18; gx <= 18; ++gx) {
             const float jx = (hash2(gx, gz) - 0.5f) * 5.2f;
@@ -770,6 +803,10 @@ void sceneryReset() {
             prop.x = x;
             prop.z = z;
             prop.y = terrainBaseHeight(x, z);
+            const TerrainSupport planted = terrainSupport(x, z);
+            if (planted.hit) {
+                prop.y = planted.height;
+            }
             prop.yaw = hash2(gx - 3, gz + 8) * 6.2831853f;
             if (roll > 0.78f) {
                 prop.kind = 0;
@@ -782,6 +819,10 @@ void sceneryReset() {
             }
             prop.hx = prop.radius;
             prop.hz = prop.radius;
+            prop.restY = prop.y;
+            prop.fall = 0.0f;
+            prop.fallVel = 0.0f;
+            prop.falling = false;
             g_props.push_back(prop);
         }
     }
@@ -841,6 +882,10 @@ void sceneryReset() {
                 prop.height = 0.92f + hash2(gx + 8, gz) * 0.20f;
                 prop.radius = prop.hx > prop.hz ? prop.hx : prop.hz;
             }
+            prop.restY = prop.y;
+            prop.fall = 0.0f;
+            prop.fallVel = 0.0f;
+            prop.falling = false;
             g_props.push_back(prop);
         }
     }
@@ -895,12 +940,14 @@ void sceneryBuildMesh(Vertex* vertices, unsigned capacity, unsigned& vertexCount
 
     for (const SceneryProp& prop : g_props) {
         if (prop.kind == 0) {
+            const unsigned start = vertexCount;
             const float stumpH = g_weather == 1 ? prop.height * 0.22f : prop.height * 0.55f;
             addBox(vertices, capacity, vertexCount, prop.x, prop.y, prop.z, prop.radius, stumpH, prop.radius, prop.yaw, 0.36f, 0.22f, 0.10f);
-            if (g_weather != 1) {
+            if (g_weather != 1 && prop.fall < 1.0f) {
                 addCone(vertices, capacity, vertexCount, prop.x, prop.y + prop.height * 0.38f, prop.z, prop.radius * 4.2f, prop.height * 0.42f, 0.16f, 0.42f, 0.16f);
                 addCone(vertices, capacity, vertexCount, prop.x, prop.y + prop.height * 0.62f, prop.z, prop.radius * 3.1f, prop.height * 0.40f, 0.18f, 0.50f, 0.18f);
             }
+            transformTreeVerts(vertices, start, vertexCount, prop);
         } else if (prop.kind == 1) {
             addRock(vertices, capacity, vertexCount, prop);
         } else if (prop.kind == 2) {
@@ -952,6 +999,71 @@ void sceneryBuildMesh(Vertex* vertices, unsigned capacity, unsigned& vertexCount
         }
     }
     g_buildDirty = false;
+    g_sceneryDirty = false;
+}
+
+void sceneryBuildLeaves(Vertex* vertices, unsigned capacity, unsigned& vertexCount) {
+    vertexCount = 0;
+    if (g_weather == 1) {
+        return;
+    }
+    for (const SceneryProp& prop : g_props) {
+        if (prop.kind != 0 || prop.fall < 1.0f) {
+            continue;
+        }
+        const unsigned start = vertexCount;
+        addCone(vertices, capacity, vertexCount, prop.x, prop.y + prop.height * 0.38f, prop.z, prop.radius * 4.2f, prop.height * 0.42f, 0.16f, 0.42f, 0.16f);
+        addCone(vertices, capacity, vertexCount, prop.x, prop.y + prop.height * 0.62f, prop.z, prop.radius * 3.1f, prop.height * 0.40f, 0.18f, 0.50f, 0.18f);
+        transformTreeVerts(vertices, start, vertexCount, prop);
+    }
+}
+
+bool sceneryUpdate(float dt) {
+    if (dt <= 0.0f) {
+        return g_sceneryDirty;
+    }
+    for (SceneryProp& prop : g_props) {
+        if (prop.kind != 0 || prop.fall >= 1.0f) {
+            continue;
+        }
+        float minH = 1000.0f;
+        bool hit = false;
+        const float sample = prop.radius + 0.18f;
+        const float ox[5] = {0.0f, sample, -sample, 0.0f, 0.0f};
+        const float oz[5] = {0.0f, 0.0f, 0.0f, sample, -sample};
+        for (int i = 0; i < 5; ++i) {
+            const TerrainSupport support = terrainSupport(prop.x + ox[i], prop.z + oz[i]);
+            if (support.hit && support.height < minH) {
+                minH = support.height;
+                hit = true;
+            }
+        }
+        if (hit && prop.restY - minH > 0.30f) {
+            prop.falling = true;
+        }
+        if (!prop.falling) {
+            continue;
+        }
+        prop.fallVel += 3.4f * dt;
+        prop.fall += prop.fallVel * dt;
+        if (prop.fall >= 1.0f) {
+            prop.fall = 1.0f;
+            prop.fallVel = 0.0f;
+            prop.falling = false;
+        }
+        if (hit && prop.y > minH) {
+            prop.y -= 3.2f * dt;
+            if (prop.y < minH) {
+                prop.y = minH;
+            }
+        }
+        g_sceneryDirty = true;
+    }
+    return g_sceneryDirty;
+}
+
+bool sceneryMeshDirty() {
+    return g_sceneryDirty;
 }
 
 void scenerySetWeather(int weather) {
@@ -985,6 +1097,11 @@ int sceneryFillShadowBoxes(float* boxes, int maxBoxes) {
             hx = g_weather == 1 ? prop.radius : prop.radius * 4.2f;
             hz = hx;
             hy = g_weather == 1 ? prop.height * 0.22f : prop.height;
+            if (prop.fall > 0.0f) {
+                hx = prop.height;
+                hz = prop.height;
+                hy = prop.radius * 4.2f;
+            }
         } else if (prop.kind >= 2) {
             hx = prop.hx;
             hz = prop.hz;
@@ -1052,6 +1169,9 @@ bool sceneryBlocksMove(float x, float feetY, float z) {
         }
     }
     for (const SceneryProp& prop : g_props) {
+        if (prop.kind == 0 && prop.fall > 0.45f) {
+            continue;
+        }
         if (feetY >= prop.y + prop.height - 0.04f) {
             continue;
         }
@@ -1180,6 +1300,9 @@ bool sceneryBlocksShot(float x, float y, float z) {
         }
     }
     for (const SceneryProp& prop : g_props) {
+        if (prop.kind == 0 && prop.fall > 0.45f) {
+            continue;
+        }
         if (y < prop.y || y > prop.y + prop.height) {
             continue;
         }

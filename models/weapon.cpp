@@ -9,21 +9,21 @@
 namespace {
 
 const WeaponDef kWeapons[kWeaponCount] = {
-    {"M4A1", "M4A1", L"M4A1.obj", true, false, 0.10f, 0.95f, false, false},
-    {"AK47", "AK47", L"AK47.obj", true, false, 0.11f, 1.00f, false, false},
-    {"SCAR", "SCAR", L"SCAR.obj", true, false, 0.11f, 0.98f, false, false},
-    {"AWP", "AWP", L"AWP.obj", false, false, 1.45f, 1.25f, true, true},
-    {"HUNTING RIFLE", "HUNT", L"Hunting Rifle.obj", false, false, 1.15f, 1.10f, true, false},
-    {"LEVER ACTION", "LEVER", L"Lever Action.obj", false, false, 0.72f, 1.05f, false, true},
-    {"MP5", "MP5", L"MP5.obj", true, false, 0.08f, 0.78f, false, false},
-    {"MP7", "MP7", L"MP7.obj", true, false, 0.07f, 0.74f, false, false},
-    {"VECTOR", "VECTOR", L"Vector.obj", true, false, 0.07f, 0.76f, false, false},
-    {"AUTO SHOTGUN", "ASHOT", L"Auto Shotgun.obj", true, false, 0.24f, 1.18f, false, false},
-    {"PUMP SHOTGUN", "PUMP", L"Pump Shotgun.obj", false, false, 0.88f, 1.15f, false, false},
-    {"MOSSBERG", "MOSS", L"MossbergShotgun.obj", false, false, 0.90f, 1.16f, false, false},
-    {"1911", "1911", L"1911.obj", false, true, 0.22f, 0.68f, false, false},
-    {"USP", "USP", L"USP.obj", false, true, 0.20f, 0.64f, false, false},
-    {"RUGER 22", "RUGER", L"Ruger 22.obj", false, true, 0.16f, 0.48f, false, false},
+    {"M4A1", "M4A1", L"M4A1.obj", true, false, 0.10f, 0.95f, false, false, 17.0f},
+    {"AK47", "AK47", L"AK47.obj", true, false, 0.11f, 1.00f, false, false, 22.0f},
+    {"SCAR", "SCAR", L"SCAR.obj", true, false, 0.11f, 0.98f, false, false, 17.0f},
+    {"AWP", "AWP", L"AWP.obj", false, false, 1.45f, 1.25f, true, true, 28.0f},
+    {"HUNTING RIFLE", "HUNT", L"Hunting Rifle.obj", false, false, 1.15f, 1.10f, true, false, 28.0f},
+    {"LEVER ACTION", "LEVER", L"Lever Action.obj", false, false, 0.72f, 1.05f, false, true, 28.0f},
+    {"MP5", "MP5", L"MP5.obj", true, false, 0.055f, 0.78f, false, false, 14.0f},
+    {"MP7", "MP7", L"MP7.obj", true, false, 0.048f, 0.74f, false, false, 14.0f},
+    {"VECTOR", "VECTOR", L"Vector.obj", true, false, 0.048f, 0.76f, false, false, 14.0f},
+    {"AUTO SHOTGUN", "ASHOT", L"Auto Shotgun.obj", true, false, 0.24f, 1.18f, false, false, 17.0f},
+    {"PUMP SHOTGUN", "PUMP", L"Pump Shotgun.obj", false, false, 0.88f, 1.15f, false, false, 28.0f},
+    {"MOSSBERG", "MOSS", L"MossbergShotgun.obj", false, false, 0.90f, 1.16f, false, false, 28.0f},
+    {"1911", "1911", L"1911.obj", false, true, 0.22f, 0.68f, false, false, 28.0f},
+    {"USP", "USP", L"USP.obj", false, true, 0.20f, 0.64f, false, false, 28.0f},
+    {"RUGER 22", "RUGER", L"Ruger 22.obj", false, true, 0.16f, 0.48f, false, false, 28.0f},
 };
 
 const AttachDef kAttachments[kAttachCount] = {

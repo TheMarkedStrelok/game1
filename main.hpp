@@ -603,6 +603,7 @@ private:
     bool m_jumpHeld = false;
     float m_walkPhase = 0.0f;
     float m_moveBlend = 0.0f;
+    bool m_sprinting = false;
     float m_animTime = 0.0f;
     float m_shootAnim = 0.0f;
     float m_remoteAnimTime[9]{};
@@ -776,6 +777,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_blockVB;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_outlineVB;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_sceneryVB;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_leafVB;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_gasVB;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_heightTex;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_heightSRV;
@@ -801,4 +803,5 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_menuFormat;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_uiBrush;
     UINT m_sceneryCount = 0;
+    UINT m_leafCount = 0;
 };

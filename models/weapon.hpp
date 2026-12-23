@@ -27,6 +27,7 @@ struct WeaponDef {
     float volume;
     bool sniper;
     bool hitscan;
+    float damage;
 };
 
 struct AttachDef {

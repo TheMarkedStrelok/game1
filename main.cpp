@@ -143,6 +143,8 @@ cbuffer Frame : register(b0) {
     float3 shadowPad;
     float3 camPos;
     float weather;
+    float alpha;
+    float alphaPad[3];
 };
 
 struct VSIn {
@@ -323,7 +325,7 @@ float4 PSMain(VSOut input) : SV_Target {
     } else if (weather > 1.5) {
         lit *= 0.78;
     }
-    return float4(graded(lit), 1.0);
+    return float4(graded(lit), alpha);
 }
 )";
 
@@ -345,6 +347,8 @@ struct FrameCB {
     float shadowPad[3];
     DirectX::XMFLOAT3 camPos;
     float weather;
+    float alpha;
+    float alphaPad[3];
 };
 
 static_assert(sizeof(FrameCB) % 16 == 0, "frame constant buffer alignment");
@@ -1468,7 +1472,8 @@ bool GameWindow::createScene() {
     sceneryDesc.Usage = D3D11_USAGE_DYNAMIC;
     sceneryDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     sceneryDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(m_device->CreateBuffer(&sceneryDesc, nullptr, &m_sceneryVB))) {
+    if (FAILED(m_device->CreateBuffer(&sceneryDesc, nullptr, &m_sceneryVB)) ||
+        FAILED(m_device->CreateBuffer(&sceneryDesc, nullptr, &m_leafVB))) {
         MessageBoxW(m_hwnd, L"Could not create the trees, rocks, and river.", L"Game", MB_ICONERROR);
         return false;
     }
@@ -1539,7 +1544,7 @@ bool GameWindow::createScene() {
     D3D11_BUFFER_DESC rainDesc = playerDesc;
     rainDesc.ByteWidth = sizeof(Vertex) * kRainCount * 6;
     hr = FAILED(hr) ? hr : m_device->CreateBuffer(&rainDesc, nullptr, &m_rainVB);
-    if (FAILED(hr) || !m_skyVB || !m_floorVB || !m_floorIB || !m_axisVB || !m_hudVB || !m_blockVB || !m_outlineVB || !m_weaponVB || !m_sceneryVB || !m_gasVB || !m_rainVB) {
+    if (FAILED(hr) || !m_skyVB || !m_floorVB || !m_floorIB || !m_axisVB || !m_hudVB || !m_blockVB || !m_outlineVB || !m_weaponVB || !m_sceneryVB || !m_leafVB || !m_gasVB || !m_rainVB) {
         MessageBoxW(m_hwnd, L"Could not create the scene geometry.", L"Game", MB_ICONERROR);
         return false;
     }
@@ -1682,6 +1687,7 @@ void GameWindow::releaseGpu() {
     m_blockVB.Reset();
     m_outlineVB.Reset();
     m_sceneryVB.Reset();
+    m_leafVB.Reset();
     m_gasVB.Reset();
     m_rainVB.Reset();
     m_heightSRV.Reset();
@@ -1796,6 +1802,7 @@ void GameWindow::updatePlayer(float dt) {
 
     const bool moving = forwardInput != 0.0f || strafeInput != 0.0f;
     m_moveBlend = moving ? 1.0f : 0.0f;
+    m_sprinting = false;
     const float stillDx = m_playerX - m_stillX;
     const float stillDy = m_playerY - m_stillY;
     const float stillDz = m_playerZ - m_stillZ;
@@ -1839,6 +1846,7 @@ void GameWindow::updatePlayer(float dt) {
         }
         if (!m_crouching && focused && keyDown(VK_SHIFT) && !keyDown('M')) {
             speed += kSprintBonus;
+            m_sprinting = true;
         }
         if (m_legSlow > 0.0f) {
             speed *= 0.42f;
@@ -2217,6 +2225,15 @@ void GameWindow::uploadScenery() {
             std::memcpy(mapped.pData, sceneryVerts.data(), sizeof(Vertex) * m_sceneryCount);
         }
         m_context->Unmap(m_sceneryVB.Get(), 0);
+    }
+    if (m_leafVB) {
+        sceneryBuildLeaves(sceneryVerts.data(), kSceneryVertexCapacity, m_leafCount);
+        if (SUCCEEDED(m_context->Map(m_leafVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            if (m_leafCount > 0) {
+                std::memcpy(mapped.pData, sceneryVerts.data(), sizeof(Vertex) * m_leafCount);
+            }
+            m_context->Unmap(m_leafVB.Get(), 0);
+        }
     }
     uploadShadows();
 }
@@ -2672,6 +2689,9 @@ void GameWindow::fireRifle() {
     if (m_dead || matchFrozen() || m_bolt > 0.0f || m_reloadLeft > 0.0f) {
         return;
     }
+    if (m_firstPerson && m_sprinting) {
+        return;
+    }
     if (m_mag[m_weaponIndex] <= 0) {
         startReload();
         return;
@@ -2722,7 +2742,8 @@ void GameWindow::applyShotHit(int remote, int part, float hitX, float hitY, floa
     }
     float damage = part == 1 ? (headshotKill ? 100.0f : 80.0f) : 28.0f;
     if (weaponDef(m_weaponIndex).automatic) {
-        damage = part == 1 ? 34.0f : 17.0f;
+        const float body = weaponDef(m_weaponIndex).damage;
+        damage = part == 1 ? body + 17.0f : body;
     }
     sendDamage(m_remoteId[remote], damage, part, hitX, hitY, hitZ);
     const float before = m_remoteHealth[remote];
@@ -3017,9 +3038,19 @@ void GameWindow::writeWeapons() {
         if (m_firstPerson) {
             float eyeX = 0.0f, eyeY = 0.0f, eyeZ = 0.0f, fwdX = 0.0f, fwdY = 0.0f, fwdZ = 0.0f, rightX = 0.0f, rightZ = 0.0f, fov = 0.0f;
             viewPose(eyeX, eyeY, eyeZ, fwdX, fwdY, fwdZ, rightX, rightZ, fov);
-            const float side = 0.16f;
-            const float drop = -0.15f;
-            const float reach = 0.52f;
+            float side = 0.16f;
+            float drop = -0.15f;
+            float reach = 0.52f;
+            if (m_moveBlend > 0.05f && m_grounded) {
+                const float bob = m_sprinting ? 1.55f : 1.0f;
+                side += std::sin(m_walkPhase) * 0.018f * bob;
+                drop += std::fabs(std::cos(m_walkPhase)) * 0.016f * bob;
+            }
+            if (m_sprinting) {
+                drop -= 0.24f;
+                reach -= 0.08f;
+                side += 0.04f;
+            }
             handX = eyeX + rightX * side + ux * drop + fwdX * reach;
             handY = eyeY + uy * drop + fwdY * reach;
             handZ = eyeZ + rightZ * side + uz * drop + fwdZ * reach;
@@ -6650,7 +6681,8 @@ void GameWindow::render() {
     if (terrainMeshDirty()) {
         uploadTerrain();
     }
-    if (buildingMeshDirty()) {
+    sceneryUpdate(dt);
+    if (buildingMeshDirty() || sceneryMeshDirty()) {
         uploadScenery();
     }
 
@@ -6685,6 +6717,7 @@ void GameWindow::render() {
     frame.boxCount = static_cast<float>(m_shadowBoxCount);
     frame.camPos = {eyeXf, eyeYf, eyeZf};
     frame.weather = static_cast<float>(m_weather);
+    frame.alpha = 1.0f;
     if (m_screen == GameScreen::Playing && m_countdown > 0.0f) {
         float t = 1.0f - m_countdown / kCountdownSeconds;
         if (t < 0.0f) {
@@ -6756,6 +6789,20 @@ void GameWindow::render() {
         m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_context->IASetVertexBuffers(0, 1, m_sceneryVB.GetAddressOf(), &stride, &offset);
         m_context->Draw(m_sceneryCount, 0);
+    }
+    if (m_leafCount > 0 && m_leafVB) {
+        frame.alpha = 0.42f;
+        upload(0.0f);
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->OMSetBlendState(m_blend.Get(), blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthRead.Get(), 0);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, m_leafVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_leafCount, 0);
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+        frame.alpha = 1.0f;
+        upload(0.0f);
     }
 
     updateBlockPreview();
@@ -9798,7 +9845,8 @@ void GameWindow::applyDummyHit(int dummy, int part, float hitX, float hitY, floa
     }
     float damage = part == 1 ? (headshotKill ? 100.0f : 80.0f) : 28.0f;
     if (weaponDef(m_weaponIndex).automatic) {
-        damage = part == 1 ? 34.0f : 17.0f;
+        const float body = weaponDef(m_weaponIndex).damage;
+        damage = part == 1 ? body + 17.0f : body;
     }
     hurtDummy(dummy, damage, m_weaponIndex);
     spawnBlood(hitX, hitY, hitZ);
