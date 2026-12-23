@@ -156,6 +156,7 @@ private:
     static LRESULT CALLBACK nameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK devPassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK devMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK updateLockProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     LRESULT handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT handleMemory(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -165,6 +166,7 @@ private:
     LRESULT handleName(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT handleDevPass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT handleDevMenu(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT handleUpdateLock(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     bool initDevice();
     bool createSwapChain(int width, int height);
@@ -177,6 +179,10 @@ private:
     void clickFrontEnd(int x, int y);
     void updateFrontEnd(float dt);
     void openDevMenu();
+    void checkRepoFiles();
+    void openUpdateLock();
+    void applyRepoUpdate();
+    void restartAfterUpdate();
     bool frontEndOpen() const;
     bool createShaders();
     bool createScene();
@@ -368,6 +374,7 @@ private:
     HWND m_nameHwnd = nullptr;
     HWND m_devPassHwnd = nullptr;
     HWND m_devMenuHwnd = nullptr;
+    HWND m_updateHwnd = nullptr;
     GameScreen m_screen = GameScreen::Menu;
     bool m_settingsFromPause = false;
     bool m_quitConfirm = false;
@@ -678,7 +685,10 @@ private:
     bool m_birdsLive = false;
     float m_birdsGain = 0.0f;
     bool m_devUnlocked = false;
+    bool m_updateLocked = false;
+    bool m_updateBusy = false;
     bool m_wallhack = false;
+    wchar_t m_updateStatus[192] = L"Checking GitHub for file updates...";
     char m_kickReason[96]{};
     int m_remoteKills[9]{};
     UINT m_devPending = 0;

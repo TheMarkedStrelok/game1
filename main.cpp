@@ -834,6 +834,7 @@ int GameWindow::run(int showCommand) {
     setFullscreen(true);
     SetMenu(m_hwnd, nullptr);
     syncMenuCursor();
+    checkRepoFiles();
 
     MSG msg{};
     for (;;) {
@@ -957,6 +958,10 @@ LRESULT GameWindow::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_LBUTTONDOWN:
+        if (m_updateLocked) {
+            openUpdateLock();
+            return 0;
+        }
         if (frontEndOpen()) {
             clickFrontEnd(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
             return 0;
@@ -2113,6 +2118,9 @@ bool GameWindow::menuCursorWanted() const {
         return true;
     }
     if (m_devMenuHwnd && IsWindowVisible(m_devMenuHwnd)) {
+        return true;
+    }
+    if (m_updateHwnd && IsWindowVisible(m_updateHwnd)) {
         return true;
     }
     if (m_memoryHwnd && IsWindowVisible(m_memoryHwnd)) {
@@ -7556,6 +7564,247 @@ bool httpExchange(const wchar_t* host, INTERNET_PORT port, const wchar_t* path, 
     return ok == TRUE && !response.empty();
 }
 
+struct RepoFile {
+    std::string path;
+    unsigned long long size = 0;
+};
+
+std::vector<RepoFile> g_repoFiles;
+std::vector<RepoFile> g_repoMismatch;
+
+void pumpUi() {
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            return;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+void gameRootDir(wchar_t* root, DWORD chars) {
+    GetModuleFileNameW(nullptr, root, chars);
+    wchar_t* slash = wcsrchr(root, L'\\');
+    if (slash) {
+        slash[1] = L'\0';
+    }
+}
+
+void utf8ToWide(const std::string& text, wchar_t* out, int chars) {
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, out, chars);
+}
+
+void appendUrlEncoded(std::wstring& out, const wchar_t* text) {
+    for (; text && *text; ++text) {
+        const wchar_t ch = *text;
+        if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9') ||
+            ch == L'-' || ch == L'_' || ch == L'.' || ch == L'~' || ch == L'/') {
+            out.push_back(ch);
+        } else {
+            wchar_t enc[8] = {};
+            swprintf_s(enc, L"%%%02X", static_cast<unsigned>(ch) & 0xFFu);
+            out += enc;
+        }
+    }
+}
+
+bool httpsGet(const wchar_t* host, const wchar_t* path, const wchar_t* headers, std::string& response) {
+    response.clear();
+    HINTERNET session = WinHttpOpen(L"CounterNigger3/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        return false;
+    }
+    WinHttpSetTimeouts(session, 15000, 15000, 30000, 120000);
+    HINTERNET connect = WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!connect) {
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    HINTERNET request = WinHttpOpenRequest(connect, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!request) {
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+    BOOL ok = WinHttpSendRequest(
+        request,
+        headers ? headers : WINHTTP_NO_ADDITIONAL_HEADERS,
+        headers ? static_cast<DWORD>(-1) : 0,
+        WINHTTP_NO_REQUEST_DATA,
+        0,
+        0,
+        0);
+    if (ok) {
+        ok = WinHttpReceiveResponse(request, nullptr);
+    }
+    DWORD status = 0;
+    DWORD statusSize = sizeof(status);
+    if (ok) {
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+        ok = status >= 200 && status < 300;
+    }
+    if (ok) {
+        DWORD available = 0;
+        while (WinHttpQueryDataAvailable(request, &available) && available > 0) {
+            std::string chunk(available, '\0');
+            DWORD read = 0;
+            if (!WinHttpReadData(request, chunk.data(), available, &read) || read == 0) {
+                break;
+            }
+            chunk.resize(read);
+            response += chunk;
+            pumpUi();
+        }
+    }
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    return ok == TRUE;
+}
+
+bool jsonStringAfter(const std::string& json, std::size_t from, const char* key, std::string& value, std::size_t limit) {
+    const std::string token = std::string("\"") + key + "\":";
+    std::size_t start = json.find(token, from);
+    if (start == std::string::npos || start >= limit) {
+        return false;
+    }
+    start += token.size();
+    while (start < json.size() && json[start] == ' ') {
+        ++start;
+    }
+    if (start >= json.size() || json[start] != '"' || start >= limit) {
+        return false;
+    }
+    const std::size_t valueStart = start + 1;
+    const std::size_t end = json.find('"', valueStart);
+    if (end == std::string::npos || end > limit) {
+        return false;
+    }
+    value = json.substr(valueStart, end - valueStart);
+    return true;
+}
+
+bool parseRepoTree(const std::string& json, std::vector<RepoFile>& files) {
+    files.clear();
+    std::size_t pos = 0;
+    while ((pos = json.find("\"path\":", pos)) != std::string::npos) {
+        std::size_t pathStart = pos + 7;
+        while (pathStart < json.size() && (json[pathStart] == ' ' || json[pathStart] == ':')) {
+            ++pathStart;
+        }
+        if (pathStart >= json.size() || json[pathStart] != '"') {
+            pos += 6;
+            continue;
+        }
+        ++pathStart;
+        const std::size_t pathEnd = json.find('"', pathStart);
+        if (pathEnd == std::string::npos) {
+            break;
+        }
+        const std::size_t next = json.find("\"path\":", pathEnd);
+        const std::size_t limit = next == std::string::npos ? json.size() : next;
+        std::string type;
+        if (jsonStringAfter(json, pathEnd, "type", type, limit) && type == "blob") {
+            const std::size_t sizeKey = json.find("\"size\":", pathEnd);
+            if (sizeKey != std::string::npos && sizeKey < limit) {
+                std::size_t digits = sizeKey + 7;
+                while (digits < json.size() && json[digits] == ' ') {
+                    ++digits;
+                }
+                RepoFile file;
+                file.path = json.substr(pathStart, pathEnd - pathStart);
+                file.size = _strtoui64(json.c_str() + digits, nullptr, 10);
+                files.push_back(file);
+            }
+        }
+        pos = pathEnd + 1;
+    }
+    return !files.empty();
+}
+
+bool localFileSize(const wchar_t* path, unsigned long long& size) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &data) || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+    size = (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    return true;
+}
+
+bool localFileMatchesRepo(const wchar_t* path, unsigned long long repoSize) {
+    unsigned long long size = 0;
+    if (!localFileSize(path, size)) {
+        return false;
+    }
+    if (size == repoSize) {
+        return true;
+    }
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    unsigned long long lfSize = 0;
+    bool binary = false;
+    char buffer[8192];
+    DWORD read = 0;
+    while (ReadFile(file, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+        for (DWORD i = 0; i < read; ++i) {
+            if (buffer[i] == '\0') {
+                binary = true;
+            }
+            if (buffer[i] != '\r') {
+                ++lfSize;
+            }
+        }
+        if (binary) {
+            break;
+        }
+    }
+    CloseHandle(file);
+    return !binary && lfSize == repoSize;
+}
+
+bool ensureParentDir(const wchar_t* filePath) {
+    wchar_t dir[MAX_PATH] = {};
+    wcsncpy_s(dir, filePath, _TRUNCATE);
+    wchar_t* slash = wcsrchr(dir, L'\\');
+    if (!slash) {
+        return true;
+    }
+    *slash = L'\0';
+    wchar_t root[MAX_PATH] = {};
+    gameRootDir(root, MAX_PATH);
+    if (_wcsicmp(dir, root) == 0 || wcsncmp(dir, root, wcslen(root)) != 0) {
+        return CreateDirectoryW(dir, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+    }
+    for (wchar_t* cursor = dir + wcslen(root); *cursor; ++cursor) {
+        if (*cursor == L'\\') {
+            *cursor = L'\0';
+            CreateDirectoryW(dir, nullptr);
+            *cursor = L'\\';
+        }
+    }
+    return CreateDirectoryW(dir, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+bool writeBinaryFile(const wchar_t* path, const std::string& data) {
+    if (!ensureParentDir(path)) {
+        return false;
+    }
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+    CloseHandle(file);
+    return ok && written == data.size();
+}
+
 bool xmlValue(const std::string& xml, const char* tag, std::string& value) {
     const std::string open = std::string("<") + tag + ">";
     const std::string close = std::string("</") + tag + ">";
@@ -9770,6 +10019,10 @@ void GameWindow::releaseUiText() {
 }
 
 void GameWindow::enterMatch() {
+    if (m_updateLocked) {
+        openUpdateLock();
+        return;
+    }
     m_screen = GameScreen::Playing;
     m_quitConfirm = false;
     m_settingsFromPause = false;
@@ -9803,6 +10056,14 @@ void GameWindow::updateFrontEnd(float dt) {
     m_menuTime += dt;
     const bool focused = GetForegroundWindow() == m_hwnd;
     const bool esc = focused && keyDown(VK_ESCAPE);
+    if (m_updateLocked) {
+        m_escHeld = esc;
+        m_zeroHeld = focused && keyDown('0');
+        if (m_updateHwnd && !IsWindowVisible(m_updateHwnd)) {
+            openUpdateLock();
+        }
+        return;
+    }
     if (esc && !m_escHeld) {
         if (m_screen == GameScreen::Playing) {
             m_screen = GameScreen::Pause;
@@ -9826,7 +10087,9 @@ void GameWindow::updateFrontEnd(float dt) {
     m_escHeld = esc;
     const bool zero = focused && keyDown('0');
     if (zero && !m_zeroHeld) {
-        if (!m_devUnlocked) {
+        if (m_updateLocked) {
+            openUpdateLock();
+        } else if (!m_devUnlocked) {
             m_devPending = kDevMenuCommand;
             openDevPass();
         } else {
@@ -9843,6 +10106,10 @@ void GameWindow::updateFrontEnd(float dt) {
 }
 
 void GameWindow::clickFrontEnd(int x, int y) {
+    if (m_updateLocked) {
+        openUpdateLock();
+        return;
+    }
     const float width = static_cast<float>(m_clientW);
     const float height = static_cast<float>(m_clientH);
     auto hit = [&](float bx, float by, float bw, float bh) {
@@ -9993,7 +10260,12 @@ void GameWindow::drawUiText() {
         m_uiBrush->SetColor(D2D1::ColorF(r, g, b, 1.0f));
         m_d2dTarget->DrawTextW(text, static_cast<UINT32>(wcslen(text)), format, D2D1::RectF(x, y, x + w, y + h), m_uiBrush.Get());
     };
-    if (m_screen == GameScreen::Menu) {
+    if (m_updateLocked) {
+        fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.72f);
+        label(L"Update required", 0.0f, height * 0.28f, width, 70.0f, m_titleFormat.Get(), 0.98f, 0.86f, 0.28f);
+        label(m_updateStatus, width * 0.5f - 420.0f, height * 0.40f, 840.0f, 70.0f, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
+        label(L"Update the files, or enter the dev code.", 0.0f, height * 0.52f, width, 40.0f, m_menuFormat.Get(), 0.90f, 0.90f, 0.86f);
+    } else if (m_screen == GameScreen::Menu) {
         fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.38f);
         label(L"Counter Nigger 3", 0.0f, height * 0.18f, width, 80.0f, m_titleFormat.Get(), 0.98f, 0.92f, 0.78f);
         const float btnW = 280.0f;
@@ -10157,6 +10429,253 @@ LRESULT GameWindow::handleDevMenu(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         m_devMenuHwnd = nullptr;
+        syncMenuCursor();
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void GameWindow::checkRepoFiles() {
+    m_updateLocked = false;
+    g_repoFiles.clear();
+    g_repoMismatch.clear();
+    wcscpy_s(m_updateStatus, L"Checking GitHub for file updates...");
+    std::string json;
+    const wchar_t* headers = L"User-Agent: CounterNigger3\r\nAccept: application/vnd.github+json\r\n";
+    if (!httpsGet(L"api.github.com", L"/repos/TheMarkedStrelok/game1/git/trees/main?recursive=1", headers, json) || !parseRepoTree(json, g_repoFiles)) {
+        m_updateLocked = true;
+        wcscpy_s(m_updateStatus, L"Could not compare files with GitHub. Update or enter the dev code.");
+        openUpdateLock();
+        return;
+    }
+    wchar_t root[MAX_PATH] = {};
+    gameRootDir(root, MAX_PATH);
+    for (const RepoFile& file : g_repoFiles) {
+        if (file.path == "settings.ini") {
+            continue;
+        }
+        wchar_t relative[MAX_PATH] = {};
+        utf8ToWide(file.path, relative, MAX_PATH);
+        for (wchar_t* cursor = relative; *cursor; ++cursor) {
+            if (*cursor == L'/') {
+                *cursor = L'\\';
+            }
+        }
+        wchar_t local[MAX_PATH] = {};
+        swprintf_s(local, L"%s%s", root, relative);
+        if (!localFileMatchesRepo(local, file.size)) {
+            g_repoMismatch.push_back(file);
+        }
+    }
+    if (!g_repoMismatch.empty()) {
+        m_updateLocked = true;
+        swprintf_s(m_updateStatus, L"Game files do not match GitHub. %u file(s) need an update.", static_cast<unsigned>(g_repoMismatch.size()));
+        openUpdateLock();
+    }
+}
+
+void GameWindow::openUpdateLock() {
+    if (!m_updateLocked) {
+        return;
+    }
+    if (m_updateHwnd) {
+        ShowWindow(m_updateHwnd, SW_SHOW);
+        SetForegroundWindow(m_updateHwnd);
+        SetWindowTextW(GetDlgItem(m_updateHwnd, 7203), m_updateStatus);
+        syncMenuCursor();
+        return;
+    }
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW updateClass{};
+        updateClass.cbSize = sizeof(updateClass);
+        updateClass.lpfnWndProc = &GameWindow::updateLockProc;
+        updateClass.hInstance = m_instance;
+        updateClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        updateClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        updateClass.lpszClassName = L"Project1UpdateLock";
+        RegisterClassExW(&updateClass);
+        registered = true;
+    }
+    RECT game{};
+    GetWindowRect(m_hwnd, &game);
+    CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_APPWINDOW, L"Project1UpdateLock", L"Update required",
+        WS_OVERLAPPED | WS_CAPTION,
+        game.left + 80, game.top + 80, 460, 280,
+        m_hwnd, nullptr, m_instance, this);
+    if (m_updateHwnd) {
+        ShowWindow(m_updateHwnd, SW_SHOW);
+        SetForegroundWindow(m_updateHwnd);
+    }
+    syncMenuCursor();
+}
+
+void GameWindow::applyRepoUpdate() {
+    if (m_updateBusy) {
+        return;
+    }
+    m_updateBusy = true;
+    wcscpy_s(m_updateStatus, L"Downloading files from GitHub...");
+    if (m_updateHwnd) {
+        SetWindowTextW(GetDlgItem(m_updateHwnd, 7203), m_updateStatus);
+        EnableWindow(GetDlgItem(m_updateHwnd, 7201), FALSE);
+        EnableWindow(GetDlgItem(m_updateHwnd, 7202), FALSE);
+    }
+    if (g_repoMismatch.empty()) {
+        checkRepoFiles();
+        if (!m_updateLocked) {
+            m_updateBusy = false;
+            return;
+        }
+    }
+    wchar_t root[MAX_PATH] = {};
+    gameRootDir(root, MAX_PATH);
+    bool ok = true;
+    for (std::size_t i = 0; i < g_repoMismatch.size(); ++i) {
+        const RepoFile& file = g_repoMismatch[i];
+        swprintf_s(m_updateStatus, L"Downloading %u / %u", static_cast<unsigned>(i + 1), static_cast<unsigned>(g_repoMismatch.size()));
+        if (m_updateHwnd) {
+            SetWindowTextW(GetDlgItem(m_updateHwnd, 7203), m_updateStatus);
+        }
+        pumpUi();
+        wchar_t widePath[MAX_PATH] = {};
+        utf8ToWide(file.path, widePath, MAX_PATH);
+        std::wstring url = L"/TheMarkedStrelok/game1/main/";
+        appendUrlEncoded(url, widePath);
+        for (wchar_t& ch : url) {
+            if (ch == L'\\') {
+                ch = L'/';
+            }
+        }
+        std::string data;
+        const wchar_t* headers = L"User-Agent: CounterNigger3\r\n";
+        if (!httpsGet(L"raw.githubusercontent.com", url.c_str(), headers, data) || data.size() != file.size) {
+            ok = false;
+            break;
+        }
+        wchar_t relative[MAX_PATH] = {};
+        wcsncpy_s(relative, widePath, _TRUNCATE);
+        for (wchar_t* cursor = relative; *cursor; ++cursor) {
+            if (*cursor == L'/') {
+                *cursor = L'\\';
+            }
+        }
+        wchar_t dest[MAX_PATH] = {};
+        if (_stricmp(file.path.c_str(), "game.exe") == 0) {
+            swprintf_s(dest, L"%sgame.exe.pending", root);
+        } else {
+            swprintf_s(dest, L"%s%s", root, relative);
+        }
+        if (!writeBinaryFile(dest, data)) {
+            ok = false;
+            break;
+        }
+    }
+    m_updateBusy = false;
+    if (m_updateHwnd) {
+        EnableWindow(GetDlgItem(m_updateHwnd, 7201), TRUE);
+        EnableWindow(GetDlgItem(m_updateHwnd, 7202), TRUE);
+    }
+    if (!ok) {
+        wcscpy_s(m_updateStatus, L"Update failed. Try again or enter the dev code.");
+        if (m_updateHwnd) {
+            SetWindowTextW(GetDlgItem(m_updateHwnd, 7203), m_updateStatus);
+        }
+        return;
+    }
+    wcscpy_s(m_updateStatus, L"Update complete. Restarting the game...");
+    if (m_updateHwnd) {
+        SetWindowTextW(GetDlgItem(m_updateHwnd, 7203), m_updateStatus);
+    }
+    restartAfterUpdate();
+}
+
+void GameWindow::restartAfterUpdate() {
+    wchar_t root[MAX_PATH] = {};
+    gameRootDir(root, MAX_PATH);
+    wchar_t script[MAX_PATH] = {};
+    swprintf_s(script, L"%sapply_update.cmd", root);
+    wchar_t body[1024] = {};
+    swprintf_s(
+        body,
+        L"@echo off\r\n"
+        L"cd /d \"%%~dp0\"\r\n"
+        L":wait\r\n"
+        L"tasklist /FI \"PID eq %lu\" /NH | find \"%lu\" >nul\r\n"
+        L"if not errorlevel 1 (\r\n"
+        L"  timeout /t 1 /nobreak >nul\r\n"
+        L"  goto wait\r\n"
+        L")\r\n"
+        L"if exist game.exe.pending (\r\n"
+        L"  del /f /q game.exe >nul 2>nul\r\n"
+        L"  move /y game.exe.pending game.exe >nul\r\n"
+        L")\r\n"
+        L"start \"\" \"%%~dp0game.exe\"\r\n"
+        L"del \"%%~f0\"\r\n",
+        GetCurrentProcessId(),
+        GetCurrentProcessId());
+    char utf8[1024] = {};
+    WideCharToMultiByte(CP_UTF8, 0, body, -1, utf8, 1024, nullptr, nullptr);
+    writeBinaryFile(script, std::string(utf8));
+    ShellExecuteW(nullptr, L"open", script, nullptr, root, SW_HIDE);
+    PostQuitMessage(0);
+}
+
+LRESULT CALLBACK GameWindow::updateLockProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    GameWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* created = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = static_cast<GameWindow*>(created->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_updateHwnd = hwnd;
+    } else {
+        self = reinterpret_cast<GameWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!self) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    return self->handleUpdateLock(hwnd, msg, wp, lp);
+}
+
+LRESULT GameWindow::handleUpdateLock(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        CreateWindowExW(0, L"STATIC", L"Game files do not match GitHub. Update to continue.", WS_CHILD | WS_VISIBLE, 16, 16, 410, 36, hwnd, nullptr, m_instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Update", WS_CHILD | WS_VISIBLE, 16, 60, 120, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7201)), m_instance, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Dev code", WS_CHILD | WS_VISIBLE, 16, 112, 80, 20, hwnd, nullptr, m_instance, nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL, 100, 108, 220, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7204)), m_instance, nullptr);
+        SendMessageW(GetDlgItem(hwnd, 7204), EM_SETLIMITTEXT, 24, 0);
+        CreateWindowExW(0, L"BUTTON", L"Unlock", WS_CHILD | WS_VISIBLE, 330, 106, 90, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7202)), m_instance, nullptr);
+        CreateWindowExW(0, L"STATIC", m_updateStatus, WS_CHILD | WS_VISIBLE, 16, 156, 410, 60, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7203)), m_instance, nullptr);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == 7201) {
+            applyRepoUpdate();
+        } else if (LOWORD(wp) == 7202) {
+            wchar_t text[32] = {};
+            GetWindowTextW(GetDlgItem(hwnd, 7204), text, 32);
+            if (hashDevPass(text) == kDevPassHash) {
+                m_devUnlocked = true;
+                m_updateLocked = false;
+                SetWindowTextW(GetDlgItem(hwnd, 7204), L"");
+                ShowWindow(hwnd, SW_HIDE);
+                syncMenuCursor();
+            } else {
+                SetWindowTextW(GetDlgItem(hwnd, 7203), L"Wrong dev code.");
+                SetWindowTextW(GetDlgItem(hwnd, 7204), L"");
+            }
+        }
+        return 0;
+    case WM_CLOSE:
+        return 0;
+    case WM_DESTROY:
+        m_updateHwnd = nullptr;
+        if (m_updateLocked) {
+            openUpdateLock();
+        }
         syncMenuCursor();
         return 0;
     default:
