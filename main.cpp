@@ -1,5 +1,6 @@
 #define _CRT_RAND_S
 #include "main.hpp"
+#include "models/integrity.hpp"
 #include "models/player.hpp"
 #include "models/terrain.hpp"
 #include "models/weapon.hpp"
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "d3d11.lib")
@@ -840,6 +842,7 @@ int GameWindow::run(int showCommand) {
     wcscpy_s(m_updateStatus, L"Checking GitHub for file updates...");
     render();
     checkRepoFiles();
+    checkLocalSizeLog();
 
     MSG msg{};
     for (;;) {
@@ -6556,6 +6559,11 @@ void GameWindow::render() {
         m_fpsTime = 0.0f;
     }
     updateFrontEnd(dt);
+    m_sizeLogAge += dt;
+    if (m_sizeLogAge >= 8.0f) {
+        m_sizeLogAge = 0.0f;
+        checkLocalSizeLog();
+    }
     if (m_screen == GameScreen::Playing) {
         updatePlayer(dt);
         updateDig(dt);
@@ -7698,9 +7706,22 @@ bool jsonStringAfter(const std::string& json, std::size_t from, const char* key,
     return true;
 }
 
-bool parseRepoTree(const std::string& json, std::vector<RepoFile>& files) {
-    files.clear();
+bool jsonFlag(const std::string& json, const char* key) {
+    const std::string token = std::string("\"") + key + "\":";
+    const std::size_t start = json.find(token);
+    if (start == std::string::npos) {
+        return false;
+    }
+    std::size_t value = start + token.size();
+    while (value < json.size() && json[value] == ' ') {
+        ++value;
+    }
+    return json.compare(value, 4, "true") == 0;
+}
+
+bool parseRepoTreeLevel(const std::string& json, const std::string& prefix, std::vector<RepoFile>& files, std::vector<std::pair<std::string, std::string>>& trees) {
     std::size_t pos = 0;
+    bool found = false;
     while ((pos = json.find("\"path\":", pos)) != std::string::npos) {
         std::size_t pathStart = pos + 7;
         while (pathStart < json.size() && (json[pathStart] == ' ' || json[pathStart] == ':')) {
@@ -7726,13 +7747,49 @@ bool parseRepoTree(const std::string& json, std::vector<RepoFile>& files) {
                     ++digits;
                 }
                 RepoFile file;
-                file.path = json.substr(pathStart, pathEnd - pathStart);
+                file.path = prefix + json.substr(pathStart, pathEnd - pathStart);
                 file.size = _strtoui64(json.c_str() + digits, nullptr, 10);
                 jsonStringAfter(json, pathEnd, "sha", file.sha, limit);
                 files.push_back(file);
+                found = true;
+            }
+        } else if (jsonStringAfter(json, pathEnd, "type", type, limit) && type == "tree") {
+            std::string sha;
+            if (jsonStringAfter(json, pathEnd, "sha", sha, limit)) {
+                trees.push_back({prefix + json.substr(pathStart, pathEnd - pathStart) + "/", sha});
+                found = true;
             }
         }
         pos = pathEnd + 1;
+    }
+    return found;
+}
+
+bool loadGithubFiles(std::vector<RepoFile>& files) {
+    files.clear();
+    const wchar_t* headers = L"User-Agent: CounterNigger3\r\nAccept: application/vnd.github+json\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n";
+    std::vector<std::pair<std::string, std::string>> pending;
+    pending.push_back({"", "main"});
+    for (std::size_t index = 0; index < pending.size() && index < 512; ++index) {
+        const std::string prefix = pending[index].first;
+        const std::string sha = pending[index].second;
+        std::wstring path = L"/repos/TheMarkedStrelok/game1/git/trees/";
+        appendUrlEncoded(path, std::wstring(sha.begin(), sha.end()).c_str());
+        path += L"?t=";
+        path += std::to_wstring(GetTickCount64());
+        std::string json;
+        if (!httpsGet(L"api.github.com", path.c_str(), headers, json) || jsonFlag(json, "truncated")) {
+            files.clear();
+            return false;
+        }
+        if (!parseRepoTreeLevel(json, prefix, files, pending)) {
+            files.clear();
+            return false;
+        }
+    }
+    if (pending.size() > 512) {
+        files.clear();
+        return false;
     }
     return !files.empty();
 }
@@ -7825,6 +7882,7 @@ bool localFileMatchesRepo(const wchar_t* path, const RepoFile& repo) {
 
 bool allowedLocalFile(const std::string& path) {
     return _stricmp(path.c_str(), "settings.ini") == 0 ||
+           _stricmp(path.c_str(), "filecache.dat") == 0 ||
            _stricmp(path.c_str(), "apply_update.cmd") == 0 ||
            _stricmp(path.c_str(), "game.exe.pending") == 0;
 }
@@ -10565,11 +10623,7 @@ void GameWindow::checkRepoFiles() {
     g_repoMismatch.clear();
     g_repoExtra.clear();
     wcscpy_s(m_updateStatus, L"Checking GitHub for file updates...");
-    std::string json;
-    wchar_t treePath[160] = {};
-    swprintf_s(treePath, L"/repos/TheMarkedStrelok/game1/git/trees/main?recursive=1&t=%llu", static_cast<unsigned long long>(GetTickCount64()));
-    const wchar_t* headers = L"User-Agent: CounterNigger3\r\nAccept: application/vnd.github+json\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n";
-    if (!httpsGet(L"api.github.com", treePath, headers, json) || !parseRepoTree(json, g_repoFiles)) {
+    if (!loadGithubFiles(g_repoFiles)) {
         m_updateChecking = false;
         m_updateLocked = true;
         wcscpy_s(m_updateStatus, L"Could not compare files with GitHub. Update or enter the dev code.");
@@ -10578,6 +10632,17 @@ void GameWindow::checkRepoFiles() {
     }
     wchar_t root[MAX_PATH] = {};
     gameRootDir(root, MAX_PATH);
+    std::vector<LocalSizeEntry> githubSizes;
+    for (const RepoFile& file : g_repoFiles) {
+        if (file.path == "settings.ini") {
+            continue;
+        }
+        LocalSizeEntry entry;
+        entry.path = file.path;
+        entry.size = file.size;
+        githubSizes.push_back(entry);
+    }
+    writeFileSizeLog(root, githubSizes);
     for (const RepoFile& file : g_repoFiles) {
         if (file.path == "settings.ini") {
             continue;
@@ -10618,6 +10683,53 @@ void GameWindow::checkRepoFiles() {
     m_updateLocked = false;
     if (m_updateHwnd) {
         ShowWindow(m_updateHwnd, SW_HIDE);
+    }
+}
+
+void GameWindow::checkLocalSizeLog() {
+    if (m_updateChecking) {
+        return;
+    }
+    wchar_t root[MAX_PATH] = {};
+    gameRootDir(root, MAX_PATH);
+    LocalSizeLogResult log{};
+    const bool readOk = readFileSizeLog(root, log);
+    if (!log.present) {
+        return;
+    }
+    if (!readOk || log.tampered || log.sizesChanged) {
+        bool githubMiss = !readOk || log.tampered || g_repoFiles.empty();
+        for (const std::string& path : log.changedPaths) {
+            const RepoFile* repo = nullptr;
+            for (const RepoFile& file : g_repoFiles) {
+                if (_stricmp(file.path.c_str(), path.c_str()) == 0) {
+                    repo = &file;
+                    break;
+                }
+            }
+            if (!repo) {
+                githubMiss = true;
+                break;
+            }
+            wchar_t relative[MAX_PATH] = {};
+            utf8ToWide(path, relative, MAX_PATH);
+            for (wchar_t* cursor = relative; *cursor; ++cursor) {
+                if (*cursor == L'/') {
+                    *cursor = L'\\';
+                }
+            }
+            wchar_t local[MAX_PATH] = {};
+            swprintf_s(local, L"%s%s", root, relative);
+            if (!localFileMatchesRepo(local, *repo)) {
+                githubMiss = true;
+                break;
+            }
+        }
+        if (githubMiss) {
+            m_updateLocked = true;
+            wcscpy_s(m_updateStatus, L"Local file sizes changed and do not match GitHub. Update to continue.");
+            openUpdateLock();
+        }
     }
 }
 

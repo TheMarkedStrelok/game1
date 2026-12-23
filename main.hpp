@@ -180,6 +180,7 @@ private:
     void updateFrontEnd(float dt);
     void openDevMenu();
     void checkRepoFiles();
+    void checkLocalSizeLog();
     void openUpdateLock();
     void applyRepoUpdate();
     void restartAfterUpdate();
@@ -688,6 +689,7 @@ private:
     bool m_updateLocked = false;
     bool m_updateChecking = false;
     bool m_updateBusy = false;
+    float m_sizeLogAge = 0.0f;
     bool m_wallhack = false;
     wchar_t m_updateStatus[192] = L"Checking GitHub for file updates...";
     char m_kickReason[96]{};
