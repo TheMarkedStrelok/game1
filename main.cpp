@@ -123,8 +123,10 @@ float4 PSMain(VSOut input) : SV_Target {
             ? lerp(horizon, zenith, saturate(dir.y))
             : lerp(horizon, below, saturate(-dir.y));
         float sunAmount = saturate(dot(dir, sunDir));
-        color += float3(1.0, 0.86, 0.55) * pow(sunAmount, 180.0);
-        color += float3(1.0, 0.72, 0.32) * pow(sunAmount, 12.0) * 0.18;
+        float sun = sunAmount * sunAmount;
+        sun *= sun;
+        color += float3(1.0, 0.86, 0.55) * sun * sunAmount;
+        color += float3(1.0, 0.72, 0.32) * sun * 0.18;
         return float4(color, 1.0);
     }
     return float4(input.color, 1.0);
@@ -979,19 +981,33 @@ bool GameWindow::createSwapChain(int width, int height) {
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> swap1;
     HRESULT hr = m_factory->CreateSwapChainForHwnd(
-        m_device.Get(), m_hwnd, &desc, nullptr, nullptr, &m_swap);
+        m_device.Get(), m_hwnd, &desc, nullptr, nullptr, &swap1);
+    m_swapFlags = desc.Flags;
     if (FAILED(hr)) {
+        desc.Flags = 0;
+        m_swapFlags = 0;
         desc.BufferCount = 1;
         desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         hr = m_factory->CreateSwapChainForHwnd(
-            m_device.Get(), m_hwnd, &desc, nullptr, nullptr, &m_swap);
+            m_device.Get(), m_hwnd, &desc, nullptr, nullptr, &swap1);
     }
     if (FAILED(hr)) {
         MessageBoxW(m_hwnd, L"Could not create the swap chain.", L"Game", MB_ICONERROR);
         return false;
     }
+    hr = swap1.As(&m_swap);
+    if (FAILED(hr)) {
+        return false;
+    }
+    if (m_swapFlags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+        m_swap->SetMaximumFrameLatency(1);
+        m_frameWait = m_swap->GetFrameLatencyWaitableObject();
+    }
+    m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER);
     return true;
 }
 
@@ -1232,7 +1248,7 @@ void GameWindow::resize(int width, int height) {
     m_target.Reset();
     m_depthView.Reset();
     m_depth.Reset();
-    const HRESULT hr = m_swap->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0);
+    const HRESULT hr = m_swap->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, m_swapFlags);
     if (SUCCEEDED(hr)) {
         createRenderTarget();
     }
@@ -1248,6 +1264,18 @@ float GameWindow::playerHeight() const {
 
 void GameWindow::updatePlayer(float dt) {
     const bool focused = GetForegroundWindow() == m_hwnd;
+    if (m_legSlow > 0.0f) {
+        m_legSlow -= dt;
+        if (m_legSlow < 0.0f) {
+            m_legSlow = 0.0f;
+        }
+    }
+    if (m_hitMarker > 0.0f) {
+        m_hitMarker -= dt;
+        if (m_hitMarker < 0.0f) {
+            m_hitMarker = 0.0f;
+        }
+    }
     if (focused && m_fullscreen && keyDown(VK_ESCAPE) && !m_lockChordHeld) {
         setFullscreen(false);
     }
@@ -1284,6 +1312,9 @@ void GameWindow::updatePlayer(float dt) {
         }
         if (!m_crouching && focused && keyDown(VK_SHIFT) && !keyDown('M')) {
             speed += kSprintBonus;
+        }
+        if (m_legSlow > 0.0f) {
+            speed *= 0.42f;
         }
         float moveX = flatX * forwardInput + rightX * strafeInput;
         float moveZ = flatZ * forwardInput + rightZ * strafeInput;
@@ -1425,20 +1456,24 @@ void GameWindow::uploadTerrain() {
     if (!m_floorVB || !m_floorIB) {
         return;
     }
-    std::vector<Vertex> vertices(kTerrainVertexCapacity);
-    std::vector<std::uint32_t> indices(kTerrainIndexCapacity);
+    if (m_terrainVerts.size() < kTerrainVertexCapacity) {
+        m_terrainVerts.resize(kTerrainVertexCapacity);
+    }
+    if (m_terrainIndices.size() < kTerrainIndexCapacity) {
+        m_terrainIndices.resize(kTerrainIndexCapacity);
+    }
     unsigned vertexCount = 0;
     unsigned indexCount = 0;
-    terrainBuildMesh(vertices.data(), indices.data(), vertexCount, indexCount);
+    terrainBuildMesh(m_terrainVerts.data(), m_terrainIndices.data(), vertexCount, indexCount);
     m_floorIndexCount = indexCount;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(m_context->Map(m_floorVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        std::memcpy(mapped.pData, vertices.data(), sizeof(Vertex) * vertexCount);
+        std::memcpy(mapped.pData, m_terrainVerts.data(), sizeof(Vertex) * vertexCount);
         m_context->Unmap(m_floorVB.Get(), 0);
     }
     if (SUCCEEDED(m_context->Map(m_floorIB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        std::memcpy(mapped.pData, indices.data(), sizeof(std::uint32_t) * indexCount);
+        std::memcpy(mapped.pData, m_terrainIndices.data(), sizeof(std::uint32_t) * indexCount);
         m_context->Unmap(m_floorIB.Get(), 0);
     }
 }
@@ -1709,28 +1744,18 @@ void GameWindow::fireRifle() {
     if (m_bolt > 0.0f) {
         return;
     }
-    int slot = -1;
-    for (int i = 0; i < 12; ++i) {
-        if (!m_shotLive[i]) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        return;
-    }
     float ox, oy, oz, dx, dy, dz;
     aimRay(ox, oy, oz, dx, dy, dz);
-    m_shotLive[slot] = true;
-    m_shotX[slot] = ox + dx * 1.4f;
-    m_shotY[slot] = oy + dy * 1.4f;
-    m_shotZ[slot] = oz + dz * 1.4f;
-    m_shotVX[slot] = dx * 55.0f;
-    m_shotVY[slot] = dy * 55.0f;
-    m_shotVZ[slot] = dz * 55.0f;
-    m_shotLife[slot] = 2.5f;
+    const float sx = ox + dx * 1.4f;
+    const float sy = oy + dy * 1.4f;
+    const float sz = oz + dz * 1.4f;
+    const float vx = dx * 82.0f;
+    const float vy = dy * 82.0f;
+    const float vz = dz * 82.0f;
+    spawnShot(m_playerId, sx, sy, sz, vx, vy, vz);
     m_bolt = 1.15f;
     playSoundFile(L"pistol-shot.mp3", L"shot", false, 1, m_playerX, m_playerY, m_playerZ, false);
+    sendShot(sx, sy, sz, vx, vy, vz);
 }
 
 void GameWindow::aimRay(float& ox, float& oy, float& oz, float& dx, float& dy, float& dz) const {
@@ -1840,6 +1865,7 @@ void GameWindow::respawnPlayer() {
     m_playerY = groundAt(m_playerX, m_playerZ, spawnHeight) ? spawnHeight : 0.0f;
     m_velY = 0.0f;
     m_health = 100.0f;
+    m_legSlow = 0.0f;
     m_falling = false;
     m_digTime = 0.0f;
     stopSound(L"dig");
@@ -1939,6 +1965,125 @@ void GameWindow::updateGrenades(float dt) {
     }
 }
 
+int GameWindow::spawnShot(int owner, float x, float y, float z, float vx, float vy, float vz) {
+    int slot = -1;
+    for (int i = 0; i < 12; ++i) {
+        if (!m_shotLive[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return -1;
+    }
+    m_shotLive[slot] = true;
+    m_shotOwner[slot] = owner;
+    m_shotX[slot] = x;
+    m_shotY[slot] = y;
+    m_shotZ[slot] = z;
+    m_shotVX[slot] = vx;
+    m_shotVY[slot] = vy;
+    m_shotVZ[slot] = vz;
+    m_shotLife[slot] = 2.5f;
+    return slot;
+}
+
+bool GameWindow::segmentHitsPlayer(float x0, float y0, float z0, float x1, float y1, float z1, float px, float py, float pz, float yaw, float heightScale, int& part, float& hitX, float& hitY, float& hitZ) const {
+    const float yawCos = std::cos(yaw);
+    const float yawSin = std::sin(yaw);
+    auto toLocal = [&](float wx, float wy, float wz, float& lx, float& ly, float& lz) {
+        const float dx = wx - px;
+        const float dz = wz - pz;
+        lx = dx * yawCos - dz * yawSin;
+        lz = dx * yawSin + dz * yawCos;
+        ly = heightScale > 0.001f ? (wy - py) / heightScale : (wy - py);
+    };
+    float lx0, ly0, lz0, lx1, ly1, lz1;
+    toLocal(x0, y0, z0, lx0, ly0, lz0);
+    toLocal(x1, y1, z1, lx1, ly1, lz1);
+    const float dx = lx1 - lx0;
+    const float dy = ly1 - ly0;
+    const float dz = lz1 - lz0;
+
+    auto segmentAabbT = [&](float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
+        float tmin = 0.0f;
+        float tmax = 1.0f;
+        auto clip = [&](float origin, float delta, float minBound, float maxBound) {
+            if (std::fabs(delta) < 0.00001f) {
+                return origin >= minBound && origin <= maxBound;
+            }
+            float t1 = (minBound - origin) / delta;
+            float t2 = (maxBound - origin) / delta;
+            if (t1 > t2) {
+                const float swap = t1;
+                t1 = t2;
+                t2 = swap;
+            }
+            if (t1 > tmin) {
+                tmin = t1;
+            }
+            if (t2 < tmax) {
+                tmax = t2;
+            }
+            return tmin <= tmax;
+        };
+        if (!clip(lx0, dx, minX, maxX) || !clip(ly0, dy, minY, maxY) || !clip(lz0, dz, minZ, maxZ)) {
+            return -1.0f;
+        }
+        return tmin;
+    };
+    auto segmentSphereT = [&](float cx, float cy, float cz, float radius) {
+        const float ox = lx0 - cx;
+        const float oy = ly0 - cy;
+        const float oz = lz0 - cz;
+        const float a = dx * dx + dy * dy + dz * dz;
+        const float b = 2.0f * (ox * dx + oy * dy + oz * dz);
+        const float c = ox * ox + oy * oy + oz * oz - radius * radius;
+        if (a < 0.0000001f) {
+            return c <= 0.0f ? 0.0f : -1.0f;
+        }
+        const float disc = b * b - 4.0f * a * c;
+        if (disc < 0.0f) {
+            return -1.0f;
+        }
+        const float root = std::sqrt(disc);
+        float t = (-b - root) / (2.0f * a);
+        if (t < 0.0f) {
+            t = (-b + root) / (2.0f * a);
+        }
+        if (t < 0.0f || t > 1.0f) {
+            return -1.0f;
+        }
+        return t;
+    };
+
+    float bestT = 2.0f;
+    int bestPart = 0;
+    auto consider = [&](float t, int hitPart) {
+        if (t >= 0.0f && t < bestT) {
+            bestT = t;
+            bestPart = hitPart;
+        }
+    };
+    consider(segmentSphereT(0.0f, 0.92f, 0.01f, 0.13f), 1);
+    consider(segmentAabbT(-0.20f, 0.48f, -0.16f, 0.20f, 0.84f, 0.16f), 0);
+    consider(segmentAabbT(-0.28f, 0.40f, -0.10f, -0.14f, 0.78f, 0.10f), 0);
+    consider(segmentAabbT(0.14f, 0.40f, -0.10f, 0.28f, 0.78f, 0.10f), 0);
+    consider(segmentAabbT(-0.18f, 0.00f, -0.12f, -0.02f, 0.50f, 0.14f), 2);
+    consider(segmentAabbT(0.02f, 0.00f, -0.12f, 0.18f, 0.50f, 0.14f), 2);
+    if (bestT > 1.0f) {
+        return false;
+    }
+    const float localX = lx0 + dx * bestT;
+    const float localY = ly0 + dy * bestT;
+    const float localZ = lz0 + dz * bestT;
+    hitX = px + localX * yawCos + localZ * yawSin;
+    hitY = py + localY * heightScale;
+    hitZ = pz - localX * yawSin + localZ * yawCos;
+    part = bestPart;
+    return true;
+}
+
 void GameWindow::updateShots(float dt) {
     if (m_bolt > 0.0f) {
         m_bolt -= dt;
@@ -1947,6 +2092,9 @@ void GameWindow::updateShots(float dt) {
         if (!m_shotLive[i]) {
             continue;
         }
+        const float oldX = m_shotX[i];
+        const float oldY = m_shotY[i];
+        const float oldZ = m_shotZ[i];
         m_shotVY[i] -= 1.5f * dt;
         m_shotX[i] += m_shotVX[i] * dt;
         m_shotY[i] += m_shotVY[i] * dt;
@@ -1961,8 +2109,34 @@ void GameWindow::updateShots(float dt) {
                 break;
             }
         }
-        if (m_shotLife[i] <= 0.0f || m_shotY[i] < -40.0f || hitBlock || (groundHit && m_shotY[i] <= groundHeight)) {
+        bool hitPlayer = false;
+        if (m_shotOwner[i] == m_playerId) {
+            for (int remote = 0; remote < 8; ++remote) {
+                if (!m_remoteLive[remote] || m_remoteId[remote] == m_playerId || m_remoteHealth[remote] <= 0.0f) {
+                    continue;
+                }
+                int part = 0;
+                float hitX = m_shotX[i];
+                float hitY = m_shotY[i];
+                float hitZ = m_shotZ[i];
+                if (segmentHitsPlayer(oldX, oldY, oldZ, m_shotX[i], m_shotY[i], m_shotZ[i], m_remoteX[remote], m_remoteY[remote], m_remoteZ[remote], m_remoteYaw[remote], 1.0f, part, hitX, hitY, hitZ)) {
+                    const float damage = part == 1 ? 80.0f : 28.0f;
+                    sendDamage(m_remoteId[remote], damage, part, hitX, hitY, hitZ);
+                    m_remoteHealth[remote] -= damage;
+                    if (m_remoteHealth[remote] < 0.0f) {
+                        m_remoteHealth[remote] = 0.0f;
+                    }
+                    spawnBlood(hitX, hitY, hitZ);
+                    playSoundFile(L"minecraft_hit_soundmp3converter_WmKv8sp.mp3", L"hit", false, 1, m_playerX, m_playerY, m_playerZ, true);
+                    m_hitMarker = 0.18f;
+                    hitPlayer = true;
+                    break;
+                }
+            }
+        }
+        if (m_shotLife[i] <= 0.0f || m_shotY[i] < -40.0f || hitBlock || hitPlayer || (groundHit && m_shotY[i] <= groundHeight)) {
             m_shotLive[i] = false;
+            m_shotOwner[i] = 0;
         }
     }
 }
@@ -2249,6 +2423,27 @@ void GameWindow::spawnBlast(float x, float y, float z) {
     }
 }
 
+void GameWindow::spawnBlood(float x, float y, float z) {
+    int spawned = 0;
+    for (int i = 0; i < 48 && spawned < 14; ++i) {
+        if (m_blastLife[i] > 0.0f) {
+            continue;
+        }
+        const float angle = static_cast<float>(spawned) * 0.91f + 0.4f;
+        const float spray = 1.4f + static_cast<float>(spawned % 5) * 0.35f;
+        m_blastX[i] = x;
+        m_blastY[i] = y;
+        m_blastZ[i] = z;
+        m_blastVX[i] = std::cos(angle) * spray;
+        m_blastVY[i] = 1.8f + static_cast<float>(spawned % 4) * 0.45f;
+        m_blastVZ[i] = std::sin(angle) * spray;
+        m_blastLife[i] = 0.38f + static_cast<float>(spawned % 3) * 0.08f;
+        m_blastSize[i] = 0.035f + static_cast<float>(spawned % 3) * 0.012f;
+        m_blastKind[i] = 2;
+        ++spawned;
+    }
+}
+
 void GameWindow::updateBlast(float dt) {
     for (int i = 0; i < 48; ++i) {
         if (m_blastLife[i] <= 0.0f) {
@@ -2292,9 +2487,18 @@ void GameWindow::writeBlast() {
         const float y = m_blastY[i];
         const float z = m_blastZ[i];
         const float s = m_blastSize[i];
-        const float r = m_blastKind[i] == 0 ? 1.0f : 0.38f;
-        const float g = m_blastKind[i] == 0 ? 0.45f : 0.26f;
-        const float b = m_blastKind[i] == 0 ? 0.12f : 0.12f;
+        float r = 0.38f;
+        float g = 0.26f;
+        float b = 0.12f;
+        if (m_blastKind[i] == 0) {
+            r = 1.0f;
+            g = 0.45f;
+            b = 0.12f;
+        } else if (m_blastKind[i] == 2) {
+            r = 0.62f;
+            g = 0.04f;
+            b = 0.05f;
+        }
         tri(x, y + s, z, x + s, y, z, x, y, z + s, r, g, b);
         tri(x, y + s, z, x, y, z + s, x - s, y, z, r, g, b);
         tri(x, y + s, z, x - s, y, z, x, y, z - s, r, g, b);
@@ -2409,9 +2613,33 @@ void GameWindow::writeHud() {
     if (m_hotbarId[m_hotbar] == 1) {
         const float cx = width * 0.5f;
         const float cy = height * 0.5f;
-        const float arm = m_aiming ? 10.0f : 7.0f;
-        quad(cx - arm, cy - 1.0f, arm * 2.0f, 2.0f, 0.95f, 0.95f, 0.92f);
-        quad(cx - 1.0f, cy - arm, 2.0f, arm * 2.0f, 0.95f, 0.95f, 0.92f);
+        const float gap = m_aiming ? 4.0f : 7.0f;
+        const float arm = m_aiming ? 9.0f : 8.0f;
+        const float thick = 2.0f;
+        const float cr = 0.95f;
+        const float cg = 0.95f;
+        const float cb = 0.92f;
+        quad(cx - gap - arm, cy - thick * 0.5f, arm, thick, cr, cg, cb);
+        quad(cx + gap, cy - thick * 0.5f, arm, thick, cr, cg, cb);
+        quad(cx - thick * 0.5f, cy - gap - arm, thick, arm, cr, cg, cb);
+        quad(cx - thick * 0.5f, cy + gap, thick, arm, cr, cg, cb);
+    }
+    if (m_hitMarker > 0.0f) {
+        const float cx = width * 0.5f;
+        const float cy = height * 0.5f;
+        const float mark = 7.0f;
+        const float fade = m_hitMarker / 0.18f;
+        const float hr = 0.95f;
+        const float hg = 0.18f + 0.55f * fade;
+        const float hb = 0.16f;
+        quad(cx - mark - 3.0f, cy - mark - 3.0f, 5.0f, 2.0f, hr, hg, hb);
+        quad(cx - mark - 3.0f, cy - mark - 3.0f, 2.0f, 5.0f, hr, hg, hb);
+        quad(cx + mark - 2.0f, cy - mark - 3.0f, 5.0f, 2.0f, hr, hg, hb);
+        quad(cx + mark + 1.0f, cy - mark - 3.0f, 2.0f, 5.0f, hr, hg, hb);
+        quad(cx - mark - 3.0f, cy + mark + 1.0f, 5.0f, 2.0f, hr, hg, hb);
+        quad(cx - mark - 3.0f, cy + mark - 2.0f, 2.0f, 5.0f, hr, hg, hb);
+        quad(cx + mark - 2.0f, cy + mark + 1.0f, 5.0f, 2.0f, hr, hg, hb);
+        quad(cx + mark + 1.0f, cy + mark - 2.0f, 2.0f, 5.0f, hr, hg, hb);
     }
 
     if (m_inventoryOpen) {
@@ -2445,6 +2673,9 @@ void GameWindow::writeHud() {
 void GameWindow::render() {
     if (!m_context || !m_target || !m_depthView) {
         return;
+    }
+    if (m_frameWait) {
+        WaitForSingleObject(m_frameWait, 50);
     }
 
     LARGE_INTEGER now{};
@@ -2595,6 +2826,17 @@ void GameWindow::render() {
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         PostQuitMessage(0);
     }
+    static long long paceLast = 0;
+    LARGE_INTEGER paceNow{};
+    QueryPerformanceCounter(&paceNow);
+    if (paceLast != 0 && m_qpcFreq != 0) {
+        const float spent = static_cast<float>(paceNow.QuadPart - paceLast) / static_cast<float>(m_qpcFreq);
+        if (spent < 0.016f) {
+            Sleep(static_cast<DWORD>((0.016f - spent) * 1000.0f));
+        }
+    }
+    QueryPerformanceCounter(&paceNow);
+    paceLast = paceNow.QuadPart;
 }
 
 void GameWindow::setFullscreen(bool fullscreen) {
@@ -3123,7 +3365,30 @@ bool lanAndGateway(char* lanIp, std::size_t lanChars, char* gateway, std::size_t
     }
     strncpy_s(lanIp, lanChars, chosen->IpAddressList.IpAddress.String, _TRUNCATE);
     strncpy_s(gateway, gatewayChars, chosen->GatewayList.IpAddress.String, _TRUNCATE);
-    return lanIp[0] != '\0' && gateway[0] != '\0' && strcmp(gateway, "0.0.0.0") != 0;
+    return lanIp[0] != '\0';
+}
+
+bool anyLanAddress(char* lanIp, std::size_t lanChars) {
+    lanIp[0] = '\0';
+    ULONG size = 0;
+    GetAdaptersInfo(nullptr, &size);
+    if (size == 0) {
+        return false;
+    }
+    std::vector<unsigned char> buffer(size);
+    IP_ADAPTER_INFO* adapters = reinterpret_cast<IP_ADAPTER_INFO*>(buffer.data());
+    if (GetAdaptersInfo(adapters, &size) != NO_ERROR) {
+        return false;
+    }
+    for (IP_ADAPTER_INFO* adapter = adapters; adapter; adapter = adapter->Next) {
+        const char* ip = adapter->IpAddressList.IpAddress.String;
+        if (!ip || ip[0] == '0' || strcmp(ip, "127.0.0.1") == 0 || strncmp(ip, "169.254.", 8) == 0) {
+            continue;
+        }
+        strncpy_s(lanIp, lanChars, ip, _TRUNCATE);
+        return true;
+    }
+    return false;
 }
 
 bool httpExchange(const wchar_t* host, INTERNET_PORT port, const wchar_t* path, const wchar_t* method, const wchar_t* headers, const char* body, std::string& response) {
@@ -3190,16 +3455,28 @@ bool xmlValue(const std::string& xml, const char* tag, std::string& value) {
     return true;
 }
 
-bool findWanControl(const std::string& xml, std::string& controlPath) {
-    const std::size_t service = xml.find("WANIPConnection");
-    if (service == std::string::npos) {
-        return false;
+bool findWanControl(const std::string& xml, std::string& controlPath, std::string& serviceUrn) {
+    const char* types[] = {
+        "urn:schemas-upnp-org:service:WANIPConnection:1",
+        "urn:schemas-upnp-org:service:WANIPConnection:2",
+        "urn:schemas-upnp-org:service:WANPPPConnection:1",
+        "urn:schemas-upnp-org:service:WANPPPConnection:2",
+    };
+    for (const char* type : types) {
+        const std::size_t service = xml.find(type);
+        if (service == std::string::npos) {
+            continue;
+        }
+        const std::size_t tag = xml.find("<controlURL>", service);
+        if (tag == std::string::npos) {
+            continue;
+        }
+        if (xmlValue(xml.substr(tag), "controlURL", controlPath)) {
+            serviceUrn = type;
+            return true;
+        }
     }
-    const std::size_t tag = xml.find("<controlURL>", service);
-    if (tag == std::string::npos) {
-        return false;
-    }
-    return xmlValue(xml.substr(tag), "controlURL", controlPath);
+    return false;
 }
 
 bool parseHttpUrl(const char* url, wchar_t* host, INTERNET_PORT& port, wchar_t* path, std::size_t pathChars) {
@@ -3301,7 +3578,7 @@ bool ssdpLocation(const char* lanIp, char* location, std::size_t chars) {
     return false;
 }
 
-bool discoverGatewayControl(const char* gateway, wchar_t* host, INTERNET_PORT& port, std::string& controlPath) {
+bool discoverGatewayControl(const char* gateway, wchar_t* host, INTERNET_PORT& port, std::string& controlPath, std::string& serviceUrn) {
     wchar_t gatewayWide[64] = {};
     MultiByteToWideChar(CP_UTF8, 0, gateway, -1, gatewayWide, 64);
     const wchar_t* paths[] = {L"/igd.xml", L"/rootDesc.xml", L"/description.xml", L"/gatedesc.xml"};
@@ -3312,7 +3589,7 @@ bool discoverGatewayControl(const char* gateway, wchar_t* host, INTERNET_PORT& p
             if (!httpExchange(gatewayWide, tryPort, path, L"GET", nullptr, nullptr, xml)) {
                 continue;
             }
-            if (!findWanControl(xml, controlPath)) {
+            if (!findWanControl(xml, controlPath, serviceUrn)) {
                 continue;
             }
             wcsncpy_s(host, 64, gatewayWide, _TRUNCATE);
@@ -3338,11 +3615,12 @@ bool discoverGatewayControl(const char* gateway, wchar_t* host, INTERNET_PORT& p
     return false;
 }
 
-bool soapWan(const wchar_t* host, INTERNET_PORT port, const std::string& controlPath, const char* action, const char* inner, std::string& response) {
+bool soapWan(const wchar_t* host, INTERNET_PORT port, const std::string& controlPath, const std::string& serviceUrn, const char* action, const char* inner, std::string& response) {
     std::string path = controlPath;
     if (path.empty() || path[0] != '/') {
         path.insert(path.begin(), '/');
     }
+    const char* service = serviceUrn.empty() ? "urn:schemas-upnp-org:service:WANIPConnection:1" : serviceUrn.c_str();
     wchar_t pathWide[128] = {};
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, pathWide, 128);
     char body[1024];
@@ -3350,106 +3628,174 @@ bool soapWan(const wchar_t* host, INTERNET_PORT port, const std::string& control
         body,
         "<?xml version=\"1.0\"?>"
         "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
-        "<s:Body><u:%s xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">%s</u:%s></s:Body></s:Envelope>",
+        "<s:Body><u:%s xmlns:u=\"%s\">%s</u:%s></s:Body></s:Envelope>",
         action,
+        service,
         inner,
         action);
-    wchar_t headers[192];
+    wchar_t headers[256];
     swprintf_s(
         headers,
-        L"Content-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"urn:schemas-upnp-org:service:WANIPConnection:1#%hs\"\r\n",
+        L"Content-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"%hs#%hs\"\r\n",
+        service,
         action);
     return httpExchange(host, port, pathWide, L"POST", headers, body, response);
+}
+
+bool GameWindowApplyUrlBase(const std::string& xml, wchar_t* host, INTERNET_PORT& port) {
+    std::string urlBase;
+    if (!xmlValue(xml, "URLBase", urlBase)) {
+        return false;
+    }
+    const std::size_t scheme = urlBase.find("://");
+    if (scheme == std::string::npos) {
+        return false;
+    }
+    const std::size_t hostStart = scheme + 3;
+    const std::size_t slash = urlBase.find('/', hostStart);
+    std::string hostPort = slash == std::string::npos ? urlBase.substr(hostStart) : urlBase.substr(hostStart, slash - hostStart);
+    const std::size_t colon = hostPort.find(':');
+    if (colon != std::string::npos) {
+        port = static_cast<INTERNET_PORT>(atoi(hostPort.c_str() + colon + 1));
+        hostPort.resize(colon);
+    }
+    MultiByteToWideChar(CP_UTF8, 0, hostPort.c_str(), -1, host, 64);
+    return host[0] != L'\0';
 }
 
 void GameWindow::openPortForward() {
     m_portMapped = false;
     m_shareAddress[0] = '\0';
+    m_upnpHost[0] = L'\0';
+    m_upnpPort = 0;
+    m_upnpPath.clear();
+    m_upnpService.clear();
+
     char gateway[64] = {};
-    if (!lanAndGateway(m_localIp, sizeof(m_localIp), gateway, sizeof(gateway))) {
+    if (!lanAndGateway(m_localIp, sizeof(m_localIp), gateway, sizeof(gateway)) &&
+        !anyLanAddress(m_localIp, sizeof(m_localIp))) {
         strncpy_s(m_localIp, "127.0.0.1", _TRUNCATE);
         sprintf_s(m_shareAddress, "%s:%d", m_localIp, m_netPort);
         return;
     }
-    wchar_t host[64] = {};
-    INTERNET_PORT port = 1900;
-    std::string controlPath;
-    wchar_t path[128] = {};
-    char location[256] = {};
-    bool discovered = false;
-    if (ssdpLocation(m_localIp, location, sizeof(location)) && parseHttpUrl(location, host, port, path, 128)) {
-        std::string xml;
-        if (httpExchange(host, port, path, L"GET", nullptr, nullptr, xml) && findWanControl(xml, controlPath)) {
-            discovered = true;
-            std::string urlBase;
-            if (xmlValue(xml, "URLBase", urlBase)) {
-                const std::size_t scheme = urlBase.find("://");
-                if (scheme != std::string::npos) {
-                    const std::size_t hostStart = scheme + 3;
-                    const std::size_t slash = urlBase.find('/', hostStart);
-                    std::string hostPort = slash == std::string::npos ? urlBase.substr(hostStart) : urlBase.substr(hostStart, slash - hostStart);
-                    const std::size_t colon = hostPort.find(':');
-                    if (colon != std::string::npos) {
-                        port = static_cast<INTERNET_PORT>(atoi(hostPort.c_str() + colon + 1));
-                        hostPort.resize(colon);
-                    }
-                    MultiByteToWideChar(CP_UTF8, 0, hostPort.c_str(), -1, host, 64);
+
+    auto tryMap = [&](const char* lanIp, const char* gatewayIp) {
+        if (!lanIp || lanIp[0] == '\0') {
+            return false;
+        }
+        wchar_t host[64] = {};
+        INTERNET_PORT port = 1900;
+        std::string controlPath;
+        std::string serviceUrn;
+        wchar_t path[128] = {};
+        char location[256] = {};
+        bool discovered = false;
+        if (ssdpLocation(lanIp, location, sizeof(location)) && parseHttpUrl(location, host, port, path, 128)) {
+            std::string xml;
+            if (httpExchange(host, port, path, L"GET", nullptr, nullptr, xml) && findWanControl(xml, controlPath, serviceUrn)) {
+                discovered = true;
+                GameWindowApplyUrlBase(xml, host, port);
+            }
+        }
+        if (!discovered && gatewayIp && gatewayIp[0] != '\0' && strcmp(gatewayIp, "0.0.0.0") != 0) {
+            discovered = discoverGatewayControl(gatewayIp, host, port, controlPath, serviceUrn);
+        }
+        if (!discovered) {
+            return false;
+        }
+        char inner[384];
+        sprintf_s(
+            inner,
+            "<NewRemoteHost></NewRemoteHost>"
+            "<NewExternalPort>%d</NewExternalPort>"
+            "<NewProtocol>TCP</NewProtocol>"
+            "<NewInternalPort>%d</NewInternalPort>"
+            "<NewInternalClient>%s</NewInternalClient>"
+            "<NewEnabled>1</NewEnabled>"
+            "<NewPortMappingDescription>Project1 Game</NewPortMappingDescription>"
+            "<NewLeaseDuration>0</NewLeaseDuration>",
+            m_netPort,
+            m_netPort,
+            lanIp);
+        std::string response;
+        bool mapped = soapWan(host, port, controlPath, serviceUrn, "AddPortMapping", inner, response) &&
+                      response.find("UPnPError") == std::string::npos;
+        if (!mapped) {
+            sprintf_s(
+                inner,
+                "<NewRemoteHost></NewRemoteHost>"
+                "<NewExternalPort>%d</NewExternalPort>"
+                "<NewProtocol>TCP</NewProtocol>"
+                "<NewInternalPort>%d</NewInternalPort>"
+                "<NewInternalClient>%s</NewInternalClient>"
+                "<NewEnabled>1</NewEnabled>"
+                "<NewPortMappingDescription>Project1 Game</NewPortMappingDescription>"
+                "<NewLeaseDuration>3600</NewLeaseDuration>",
+                m_netPort,
+                m_netPort,
+                lanIp);
+            mapped = soapWan(host, port, controlPath, serviceUrn, "AddPortMapping", inner, response) &&
+                     response.find("UPnPError") == std::string::npos;
+        }
+        if (!mapped) {
+            return false;
+        }
+        strncpy_s(m_localIp, lanIp, _TRUNCATE);
+        wcsncpy_s(m_upnpHost, host, _TRUNCATE);
+        m_upnpPort = port;
+        m_upnpPath = controlPath;
+        m_upnpService = serviceUrn;
+        m_portMapped = true;
+        std::string publicIp;
+        std::string ipResponse;
+        if (soapWan(host, port, controlPath, serviceUrn, "GetExternalIPAddress", "", ipResponse)) {
+            xmlValue(ipResponse, "NewExternalIPAddress", publicIp);
+        }
+        if (!publicIp.empty() && publicIp != "0.0.0.0") {
+            sprintf_s(m_shareAddress, "%s:%d", publicIp.c_str(), m_netPort);
+        } else {
+            sprintf_s(m_shareAddress, "%s:%d", m_localIp, m_netPort);
+        }
+        return true;
+    };
+
+    if (tryMap(m_localIp, gateway)) {
+        return;
+    }
+
+    ULONG size = 0;
+    GetAdaptersInfo(nullptr, &size);
+    if (size > 0) {
+        std::vector<unsigned char> buffer(size);
+        IP_ADAPTER_INFO* adapters = reinterpret_cast<IP_ADAPTER_INFO*>(buffer.data());
+        if (GetAdaptersInfo(adapters, &size) == NO_ERROR) {
+            for (IP_ADAPTER_INFO* adapter = adapters; adapter; adapter = adapter->Next) {
+                const char* ip = adapter->IpAddressList.IpAddress.String;
+                const char* gw = adapter->GatewayList.IpAddress.String;
+                if (!ip || ip[0] == '0' || strcmp(ip, m_localIp) == 0) {
+                    continue;
+                }
+                if (tryMap(ip, gw)) {
+                    return;
                 }
             }
         }
     }
-    if (!discovered && !discoverGatewayControl(gateway, host, port, controlPath)) {
-        sprintf_s(m_shareAddress, "%s:%d", m_localIp, m_netPort);
-        return;
-    }
-    char inner[384];
-    sprintf_s(
-        inner,
-        "<NewRemoteHost></NewRemoteHost>"
-        "<NewExternalPort>%d</NewExternalPort>"
-        "<NewProtocol>TCP</NewProtocol>"
-        "<NewInternalPort>%d</NewInternalPort>"
-        "<NewInternalClient>%s</NewInternalClient>"
-        "<NewEnabled>1</NewEnabled>"
-        "<NewPortMappingDescription>Project1 Game</NewPortMappingDescription>"
-        "<NewLeaseDuration>0</NewLeaseDuration>",
-        m_netPort,
-        m_netPort,
-        m_localIp);
-    std::string response;
-    m_portMapped = soapWan(host, port, controlPath, "AddPortMapping", inner, response) &&
-                   response.find("UPnPError") == std::string::npos;
-    std::string publicIp;
-    std::string ipResponse;
-    if (soapWan(host, port, controlPath, "GetExternalIPAddress", "", ipResponse)) {
-        xmlValue(ipResponse, "NewExternalIPAddress", publicIp);
-    }
-    if (m_portMapped && !publicIp.empty() && publicIp != "0.0.0.0") {
-        sprintf_s(m_shareAddress, "%s:%d", publicIp.c_str(), m_netPort);
-    } else {
-        sprintf_s(m_shareAddress, "%s:%d", m_localIp, m_netPort);
-    }
+    sprintf_s(m_shareAddress, "%s:%d", m_localIp, m_netPort);
 }
 
 void GameWindow::closePortForward() {
     if (!m_portMapped) {
         return;
     }
-    char lan[64] = {};
-    char gateway[64] = {};
-    if (lanAndGateway(lan, sizeof(lan), gateway, sizeof(gateway))) {
-        wchar_t host[64] = {};
-        INTERNET_PORT port = 1900;
-        std::string controlPath;
-        if (discoverGatewayControl(gateway, host, port, controlPath)) {
-            char inner[160];
-            sprintf_s(
-                inner,
-                "<NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>TCP</NewProtocol>",
-                m_netPort);
-            std::string response;
-            soapWan(host, port, controlPath, "DeletePortMapping", inner, response);
-        }
+    if (m_upnpHost[0] != L'\0' && !m_upnpPath.empty()) {
+        char inner[160];
+        sprintf_s(
+            inner,
+            "<NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>TCP</NewProtocol>",
+            m_netPort);
+        std::string response;
+        soapWan(m_upnpHost, m_upnpPort, m_upnpPath, m_upnpService, "DeletePortMapping", inner, response);
     }
     m_portMapped = false;
 }
@@ -3545,14 +3891,34 @@ void GameWindow::joinGame() {
     send(sock, hello, static_cast<int>(strlen(hello)), 0);
 }
 
+void GameWindow::sendNetLine(const char* line) {
+    if (!line) {
+        return;
+    }
+    const int length = static_cast<int>(strlen(line));
+    for (int i = 0; i < 4; ++i) {
+        if (m_sockets[i] != INVALID_SOCKET) {
+            send(m_sockets[i], line, length, 0);
+        }
+    }
+}
+
+void GameWindow::sendShot(float x, float y, float z, float vx, float vy, float vz) {
+    char line[128];
+    sprintf_s(line, "F %d %.3f %.3f %.3f %.3f %.3f %.3f\n", m_playerId, x, y, z, vx, vy, vz);
+    sendNetLine(line);
+}
+
+void GameWindow::sendDamage(int victimId, float amount, int part, float x, float y, float z) {
+    char line[96];
+    sprintf_s(line, "D %d %.1f %d %.3f %.3f %.3f\n", victimId, amount, part, x, y, z);
+    sendNetLine(line);
+}
+
 void GameWindow::sendLocalState() {
     char line[128];
     sprintf_s(line, "P %d %.3f %.3f %.3f %.3f %.1f\n", m_playerId, m_playerX, m_playerY, m_playerZ, m_yaw, m_health);
-    for (int i = 0; i < 4; ++i) {
-        if (m_sockets[i] != INVALID_SOCKET) {
-            send(m_sockets[i], line, static_cast<int>(strlen(line)), 0);
-        }
-    }
+    sendNetLine(line);
 }
 
 void GameWindow::sendWorldEvent(int type, float x, float y, float z) {
@@ -3711,6 +4077,41 @@ void GameWindow::handleNetLine(int slot, const char* line) {
             const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
             if (dist < 4.0f) {
                 hurtPlayer(55.0f * (1.0f - dist / 4.0f));
+            }
+        }
+        if (m_hosting) {
+            char relay[128];
+            sprintf_s(relay, "%s\n", line);
+            for (int i = 0; i < 4; ++i) {
+                if (i != slot && m_sockets[i] != INVALID_SOCKET) {
+                    send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
+                }
+            }
+        }
+        return;
+    }
+    float vx = 0, vy = 0, vz = 0;
+    if (sscanf_s(line, "F %d %f %f %f %f %f %f", &id, &x, &y, &z, &vx, &vy, &vz) == 7 && id != m_playerId) {
+        spawnShot(id, x, y, z, vx, vy, vz);
+        if (m_hosting) {
+            char relay[128];
+            sprintf_s(relay, "%s\n", line);
+            for (int i = 0; i < 4; ++i) {
+                if (i != slot && m_sockets[i] != INVALID_SOCKET) {
+                    send(m_sockets[i], relay, static_cast<int>(strlen(relay)), 0);
+                }
+            }
+        }
+        return;
+    }
+    float amount = 0.0f;
+    int part = 0;
+    if (sscanf_s(line, "D %d %f %d %f %f %f", &id, &amount, &part, &x, &y, &z) == 6) {
+        spawnBlood(x, y, z);
+        if (id == m_playerId) {
+            hurtPlayer(amount);
+            if (part == 2) {
+                m_legSlow = 5.0f;
             }
         }
         if (m_hosting) {
@@ -3895,7 +4296,7 @@ LRESULT GameWindow::handleNet(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateWindowExW(0, L"BUTTON", L"Connect", WS_CHILD | WS_VISIBLE, 104, 156, 80, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5005)), m_instance, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Copy", WS_CHILD | WS_VISIBLE, 192, 156, 80, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5008)), m_instance, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Disconnect", WS_CHILD | WS_VISIBLE, 280, 156, 100, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5006)), m_instance, nullptr);
-        CreateWindowExW(0, L"STATIC", L"Press Host. Outside players use the Share address.", WS_CHILD | WS_VISIBLE, 16, 200, 420, 120, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5007)), m_instance, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Anyone can host. Press Host, then share the address.", WS_CHILD | WS_VISIBLE, 16, 200, 420, 120, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5007)), m_instance, nullptr);
         return 0;
     }
     case WM_COMMAND: {
