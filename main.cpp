@@ -1,3 +1,4 @@
+#define _CRT_RAND_S
 #include "main.hpp"
 #include "models/player.hpp"
 #include "models/terrain.hpp"
@@ -6,13 +7,17 @@
 #include <d3dcompiler.h>
 #include <iphlpapi.h>
 #include <mmsystem.h>
+#include <netfw.h>
+#include <oleauto.h>
 #include <psapi.h>
+#include <shellapi.h>
 #include <winhttp.h>
 
 #include <DirectXMath.h>
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -28,6 +33,10 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
@@ -157,6 +166,236 @@ Microsoft::WRL::ComPtr<ID3D11Buffer> makeStaticVB(ID3D11Device* device, const Ve
 void enableDpiAwareness() {
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         SetProcessDPIAware();
+    }
+}
+
+bool isProcessElevated() {
+    BOOL elevated = FALSE;
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        TOKEN_ELEVATION elevation{};
+        DWORD size = 0;
+        if (GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size)) {
+            elevated = elevation.TokenIsElevated;
+        }
+        CloseHandle(token);
+    }
+    return elevated == TRUE;
+}
+
+bool sameExePath(BSTR application, const wchar_t* exePath) {
+    if (!application || !exePath) {
+        return false;
+    }
+    wchar_t fullApp[MAX_PATH] = {};
+    wchar_t fullExe[MAX_PATH] = {};
+    if (!GetFullPathNameW(application, MAX_PATH, fullApp, nullptr)) {
+        wcsncpy_s(fullApp, application, _TRUNCATE);
+    }
+    if (!GetFullPathNameW(exePath, MAX_PATH, fullExe, nullptr)) {
+        wcsncpy_s(fullExe, exePath, _TRUNCATE);
+    }
+    return _wcsicmp(fullApp, fullExe) == 0;
+}
+
+bool gameFirewallAllowsOutside() {
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    INetFwPolicy2* policy = nullptr;
+    INetFwRules* rules = nullptr;
+    IUnknown* unknown = nullptr;
+    IEnumVARIANT* enumerator = nullptr;
+    bool allowed = false;
+    bool blocked = false;
+
+    if (FAILED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2), reinterpret_cast<void**>(&policy))) ||
+        FAILED(policy->get_Rules(&rules)) ||
+        FAILED(rules->get__NewEnum(&unknown)) ||
+        FAILED(unknown->QueryInterface(__uuidof(IEnumVARIANT), reinterpret_cast<void**>(&enumerator)))) {
+        if (enumerator) {
+            enumerator->Release();
+        }
+        if (unknown) {
+            unknown->Release();
+        }
+        if (rules) {
+            rules->Release();
+        }
+        if (policy) {
+            policy->Release();
+        }
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+        return false;
+    }
+
+    VARIANT item;
+    VariantInit(&item);
+    while (enumerator->Next(1, &item, nullptr) == S_OK) {
+        if (item.vt == VT_DISPATCH && item.pdispVal) {
+            INetFwRule* rule = nullptr;
+            if (SUCCEEDED(item.pdispVal->QueryInterface(__uuidof(INetFwRule), reinterpret_cast<void**>(&rule)))) {
+                BSTR application = nullptr;
+                VARIANT_BOOL enabled = VARIANT_FALSE;
+                NET_FW_RULE_DIRECTION direction = NET_FW_RULE_DIR_IN;
+                NET_FW_ACTION action = NET_FW_ACTION_BLOCK;
+                long profiles = 0;
+                long protocol = NET_FW_IP_PROTOCOL_ANY;
+                rule->get_ApplicationName(&application);
+                rule->get_Enabled(&enabled);
+                rule->get_Direction(&direction);
+                rule->get_Action(&action);
+                rule->get_Profiles(&profiles);
+                rule->get_Protocol(&protocol);
+                if (enabled == VARIANT_TRUE && direction == NET_FW_RULE_DIR_IN && sameExePath(application, exePath)) {
+                    if (action == NET_FW_ACTION_BLOCK) {
+                        blocked = true;
+                    }
+                    if (action == NET_FW_ACTION_ALLOW &&
+                        (protocol == NET_FW_IP_PROTOCOL_TCP || protocol == NET_FW_IP_PROTOCOL_ANY) &&
+                        (profiles & NET_FW_PROFILE2_PUBLIC) != 0 &&
+                        (profiles & NET_FW_PROFILE2_PRIVATE) != 0) {
+                        allowed = true;
+                    }
+                }
+                if (application) {
+                    SysFreeString(application);
+                }
+                rule->Release();
+            }
+        }
+        VariantClear(&item);
+    }
+
+    enumerator->Release();
+    unknown->Release();
+    rules->Release();
+    policy->Release();
+    if (SUCCEEDED(init)) {
+        CoUninitialize();
+    }
+    return allowed && !blocked;
+}
+
+bool addFirewallAllowRule(INetFwRules* rules, const wchar_t* exePath, const wchar_t* name, long protocol) {
+    INetFwRule* rule = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwRule), reinterpret_cast<void**>(&rule)))) {
+        return false;
+    }
+    BSTR existing = SysAllocString(name);
+    rules->Remove(existing);
+    SysFreeString(existing);
+    BSTR ruleName = SysAllocString(name);
+    BSTR application = SysAllocString(exePath);
+    BSTR description = SysAllocString(L"Allow outside network connections for the game.");
+    rule->put_Name(ruleName);
+    rule->put_Description(description);
+    rule->put_ApplicationName(application);
+    rule->put_Protocol(protocol);
+    rule->put_Direction(NET_FW_RULE_DIR_IN);
+    rule->put_Action(NET_FW_ACTION_ALLOW);
+    rule->put_Profiles(NET_FW_PROFILE2_ALL);
+    rule->put_Enabled(VARIANT_TRUE);
+    rule->put_EdgeTraversal(VARIANT_TRUE);
+    const HRESULT added = rules->Add(rule);
+    SysFreeString(ruleName);
+    SysFreeString(application);
+    SysFreeString(description);
+    rule->Release();
+    return SUCCEEDED(added);
+}
+
+bool authorizeGameFirewall() {
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    INetFwPolicy2* policy = nullptr;
+    INetFwRules* rules = nullptr;
+    IUnknown* unknown = nullptr;
+    IEnumVARIANT* enumerator = nullptr;
+    bool ok = false;
+
+    if (FAILED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2), reinterpret_cast<void**>(&policy))) ||
+        FAILED(policy->get_Rules(&rules)) ||
+        FAILED(rules->get__NewEnum(&unknown)) ||
+        FAILED(unknown->QueryInterface(__uuidof(IEnumVARIANT), reinterpret_cast<void**>(&enumerator)))) {
+        if (enumerator) {
+            enumerator->Release();
+        }
+        if (unknown) {
+            unknown->Release();
+        }
+        if (rules) {
+            rules->Release();
+        }
+        if (policy) {
+            policy->Release();
+        }
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+        return false;
+    }
+
+    VARIANT item;
+    VariantInit(&item);
+    while (enumerator->Next(1, &item, nullptr) == S_OK) {
+        if (item.vt == VT_DISPATCH && item.pdispVal) {
+            INetFwRule* rule = nullptr;
+            if (SUCCEEDED(item.pdispVal->QueryInterface(__uuidof(INetFwRule), reinterpret_cast<void**>(&rule)))) {
+                BSTR application = nullptr;
+                NET_FW_RULE_DIRECTION direction = NET_FW_RULE_DIR_IN;
+                rule->get_ApplicationName(&application);
+                rule->get_Direction(&direction);
+                if (direction == NET_FW_RULE_DIR_IN && sameExePath(application, exePath)) {
+                    rule->put_Enabled(VARIANT_FALSE);
+                }
+                if (application) {
+                    SysFreeString(application);
+                }
+                rule->Release();
+            }
+        }
+        VariantClear(&item);
+    }
+
+    ok = addFirewallAllowRule(rules, exePath, L"game1 inbound TCP", NET_FW_IP_PROTOCOL_TCP) &&
+         addFirewallAllowRule(rules, exePath, L"game1 inbound UDP", NET_FW_IP_PROTOCOL_UDP);
+
+    enumerator->Release();
+    unknown->Release();
+    rules->Release();
+    policy->Release();
+    if (SUCCEEDED(init)) {
+        CoUninitialize();
+    }
+    return ok;
+}
+
+void ensureOutsideFirewallAccess() {
+    if (gameFirewallAllowsOutside()) {
+        return;
+    }
+    if (isProcessElevated()) {
+        authorizeGameFirewall();
+        return;
+    }
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = L"runas";
+    info.lpFile = exePath;
+    info.lpParameters = L"--allow-firewall";
+    info.nShow = SW_HIDE;
+    if (ShellExecuteExW(&info) && info.hProcess) {
+        WaitForSingleObject(info.hProcess, 60000);
+        CloseHandle(info.hProcess);
     }
 }
 
@@ -309,6 +548,7 @@ bool GameWindow::collectLocalRegions(MemoryScope scope, std::vector<MemoryRegion
 bool GameWindow::create(HINSTANCE instance) {
     m_instance = instance;
     loadSettings();
+    assignPlayerId();
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     m_qpcFreq = frequency.QuadPart;
@@ -2604,8 +2844,6 @@ void GameWindow::loadSettings() {
             m_volWalking = value;
         } else if (sscanf_s(line, "port=%d", &value) == 1) {
             m_netPort = value;
-        } else if (sscanf_s(line, "playerid=%d", &value) == 1) {
-            m_playerId = value;
         } else if (strncmp(line, "host=", 5) == 0) {
             strncpy_s(m_netHost, line + 5, _TRUNCATE);
             char* end = m_netHost + strlen(m_netHost);
@@ -2648,9 +2886,6 @@ void GameWindow::loadSettings() {
     if (m_netPort < 1 || m_netPort > 65535) {
         m_netPort = 27015;
     }
-    if (m_playerId < 1) {
-        m_playerId = 1;
-    }
     if (m_netHost[0] == '\0') {
         strncpy_s(m_netHost, "127.0.0.1", _TRUNCATE);
     }
@@ -2674,7 +2909,6 @@ bool GameWindow::settingsDifferFromFile() const {
     int firearms = -1;
     int walking = -1;
     int port = -1;
-    int playerId = -1;
     char host[64] = {};
     char line[128];
     while (fgets(line, sizeof(line), file)) {
@@ -2693,8 +2927,6 @@ bool GameWindow::settingsDifferFromFile() const {
             walking = value;
         } else if (sscanf_s(line, "port=%d", &value) == 1) {
             port = value;
-        } else if (sscanf_s(line, "playerid=%d", &value) == 1) {
-            playerId = value;
         } else if (strncmp(line, "host=", 5) == 0) {
             strncpy_s(host, line + 5, _TRUNCATE);
             char* end = host + strlen(host);
@@ -2708,7 +2940,7 @@ bool GameWindow::settingsDifferFromFile() const {
     const int saveH = m_fullscreen ? m_windowedH : m_clientH;
     return width != saveW || height != saveH || fullscreen != (m_fullscreen ? 1 : 0) ||
            general != m_volGeneral || firearms != m_volFirearms || walking != m_volWalking ||
-           port != m_netPort || playerId != m_playerId || strcmp(host, m_netHost) != 0;
+           port != m_netPort || strcmp(host, m_netHost) != 0;
 }
 
 void GameWindow::saveSettings() {
@@ -2727,9 +2959,9 @@ void GameWindow::saveSettings() {
     const int saveH = m_fullscreen ? m_windowedH : m_clientH;
     fprintf(
         file,
-        "width=%d\nheight=%d\nfullscreen=%d\ngeneral=%d\nfirearms=%d\nwalking=%d\nport=%d\nplayerid=%d\nhost=%s\n",
+        "width=%d\nheight=%d\nfullscreen=%d\ngeneral=%d\nfirearms=%d\nwalking=%d\nport=%d\nhost=%s\n",
         saveW, saveH, m_fullscreen ? 1 : 0, m_volGeneral, m_volFirearms, m_volWalking,
-        m_netPort, m_playerId, m_netHost);
+        m_netPort, m_netHost);
     fclose(file);
     MessageBoxW(m_hwnd, L"Settings saved.", L"Settings", MB_OK);
 }
@@ -2740,6 +2972,16 @@ void GameWindow::startNetwork() {
     }
     WSADATA data{};
     m_winsock = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+}
+
+void GameWindow::assignPlayerId() {
+    unsigned int value = 0;
+    if (rand_s(&value) != 0) {
+        LARGE_INTEGER counter{};
+        QueryPerformanceCounter(&counter);
+        value = GetTickCount() ^ GetCurrentProcessId() ^ counter.LowPart;
+    }
+    m_playerId = static_cast<int>((value % 2000000000u) + 1u);
 }
 
 void GameWindow::releaseFirewallSocket() {
@@ -2960,6 +3202,105 @@ bool findWanControl(const std::string& xml, std::string& controlPath) {
     return xmlValue(xml.substr(tag), "controlURL", controlPath);
 }
 
+bool parseHttpUrl(const char* url, wchar_t* host, INTERNET_PORT& port, wchar_t* path, std::size_t pathChars) {
+    if (!url || _strnicmp(url, "http://", 7) != 0) {
+        return false;
+    }
+    const char* rest = url + 7;
+    const char* slash = strchr(rest, '/');
+    char hostPort[128] = {};
+    if (slash) {
+        const std::size_t hostLen = static_cast<std::size_t>(slash - rest);
+        if (hostLen >= sizeof(hostPort)) {
+            return false;
+        }
+        memcpy(hostPort, rest, hostLen);
+        MultiByteToWideChar(CP_UTF8, 0, slash, -1, path, static_cast<int>(pathChars));
+    } else {
+        strncpy_s(hostPort, rest, _TRUNCATE);
+        wcsncpy_s(path, pathChars, L"/", _TRUNCATE);
+    }
+    port = 80;
+    char* colon = strrchr(hostPort, ':');
+    if (colon && colon != hostPort) {
+        *colon = '\0';
+        port = static_cast<INTERNET_PORT>(atoi(colon + 1));
+    }
+    MultiByteToWideChar(CP_UTF8, 0, hostPort, -1, host, 64);
+    return host[0] != L'\0' && port != 0;
+}
+
+bool ssdpLocation(const char* lanIp, char* location, std::size_t chars) {
+    location[0] = '\0';
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET) {
+        return false;
+    }
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_port = 0;
+    if (lanIp && lanIp[0] != '\0') {
+        inet_pton(AF_INET, lanIp, &local.sin_addr);
+    }
+    if (bind(sock, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+        closesocket(sock);
+        return false;
+    }
+    DWORD timeout = 2500;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    if (lanIp && lanIp[0] != '\0') {
+        IN_ADDR iface{};
+        inet_pton(AF_INET, lanIp, &iface);
+        setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&iface), sizeof(iface));
+    }
+    const char* searches[] = {
+        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n",
+        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: upnp:rootdevice\r\n\r\n",
+    };
+    sockaddr_in dest{};
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons(1900);
+    inet_pton(AF_INET, "239.255.255.250", &dest.sin_addr);
+    for (const char* search : searches) {
+        sendto(sock, search, static_cast<int>(strlen(search)), 0, reinterpret_cast<sockaddr*>(&dest), sizeof(dest));
+        for (int i = 0; i < 8; ++i) {
+            char buffer[1024] = {};
+            sockaddr_in from{};
+            int fromLen = sizeof(from);
+            const int got = recvfrom(sock, buffer, sizeof(buffer) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+            if (got <= 0) {
+                break;
+            }
+            buffer[got] = '\0';
+            const char* key = nullptr;
+            for (char* cursor = buffer; *cursor; ++cursor) {
+                if (_strnicmp(cursor, "LOCATION:", 9) == 0) {
+                    key = cursor + 9;
+                    break;
+                }
+            }
+            if (!key) {
+                continue;
+            }
+            while (*key == ' ' || *key == '\t') {
+                ++key;
+            }
+            std::size_t n = 0;
+            while (key[n] && key[n] != '\r' && key[n] != '\n' && n + 1 < chars) {
+                location[n] = key[n];
+                ++n;
+            }
+            location[n] = '\0';
+            if (location[0] != '\0') {
+                closesocket(sock);
+                return true;
+            }
+        }
+    }
+    closesocket(sock);
+    return false;
+}
+
 bool discoverGatewayControl(const char* gateway, wchar_t* host, INTERNET_PORT& port, std::string& controlPath) {
     wchar_t gatewayWide[64] = {};
     MultiByteToWideChar(CP_UTF8, 0, gateway, -1, gatewayWide, 64);
@@ -3033,7 +3374,31 @@ void GameWindow::openPortForward() {
     wchar_t host[64] = {};
     INTERNET_PORT port = 1900;
     std::string controlPath;
-    if (!discoverGatewayControl(gateway, host, port, controlPath)) {
+    wchar_t path[128] = {};
+    char location[256] = {};
+    bool discovered = false;
+    if (ssdpLocation(m_localIp, location, sizeof(location)) && parseHttpUrl(location, host, port, path, 128)) {
+        std::string xml;
+        if (httpExchange(host, port, path, L"GET", nullptr, nullptr, xml) && findWanControl(xml, controlPath)) {
+            discovered = true;
+            std::string urlBase;
+            if (xmlValue(xml, "URLBase", urlBase)) {
+                const std::size_t scheme = urlBase.find("://");
+                if (scheme != std::string::npos) {
+                    const std::size_t hostStart = scheme + 3;
+                    const std::size_t slash = urlBase.find('/', hostStart);
+                    std::string hostPort = slash == std::string::npos ? urlBase.substr(hostStart) : urlBase.substr(hostStart, slash - hostStart);
+                    const std::size_t colon = hostPort.find(':');
+                    if (colon != std::string::npos) {
+                        port = static_cast<INTERNET_PORT>(atoi(hostPort.c_str() + colon + 1));
+                        hostPort.resize(colon);
+                    }
+                    MultiByteToWideChar(CP_UTF8, 0, hostPort.c_str(), -1, host, 64);
+                }
+            }
+        }
+    }
+    if (!discovered && !discoverGatewayControl(gateway, host, port, controlPath)) {
         sprintf_s(m_shareAddress, "%s:%d", m_localIp, m_netPort);
         return;
     }
@@ -3222,19 +3587,16 @@ void GameWindow::sendPlacedBlocks(SOCKET socket) {
 }
 
 void GameWindow::localListenText(wchar_t* out, std::size_t chars) const {
-    char hostName[256] = {};
     wchar_t addresses[192] = L"";
-    if (gethostname(hostName, 256) == 0) {
-        addrinfo hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* resolved = nullptr;
-        if (getaddrinfo(hostName, nullptr, &hints, &resolved) == 0) {
-            for (addrinfo* it = resolved; it; it = it->ai_next) {
-                char ip[64] = {};
-                const sockaddr_in* addr = reinterpret_cast<const sockaddr_in*>(it->ai_addr);
-                inet_ntop(AF_INET, &addr->sin_addr, ip, 64);
-                if (strcmp(ip, "127.0.0.1") == 0) {
+    ULONG size = 0;
+    GetAdaptersInfo(nullptr, &size);
+    if (size > 0) {
+        std::vector<unsigned char> buffer(size);
+        IP_ADAPTER_INFO* adapters = reinterpret_cast<IP_ADAPTER_INFO*>(buffer.data());
+        if (GetAdaptersInfo(adapters, &size) == NO_ERROR) {
+            for (IP_ADAPTER_INFO* adapter = adapters; adapter; adapter = adapter->Next) {
+                const char* ip = adapter->IpAddressList.IpAddress.String;
+                if (!ip || ip[0] == '0' || strcmp(ip, "127.0.0.1") == 0 || strncmp(ip, "169.254.", 8) == 0) {
                     continue;
                 }
                 wchar_t wide[64] = {};
@@ -3244,7 +3606,6 @@ void GameWindow::localListenText(wchar_t* out, std::size_t chars) const {
                 }
                 wcscat_s(addresses, wide);
             }
-            freeaddrinfo(resolved);
         }
     }
     if (addresses[0] == L'\0') {
@@ -3253,9 +3614,9 @@ void GameWindow::localListenText(wchar_t* out, std::size_t chars) const {
     wchar_t share[80] = {};
     MultiByteToWideChar(CP_UTF8, 0, m_shareAddress, -1, share, 80);
     if (m_portMapped) {
-        swprintf_s(out, chars, L"Hosting. Friends join with %s", share);
+        swprintf_s(out, chars, L"Hosting. Outside players join %s. Local addresses: %s", share, addresses);
     } else {
-        swprintf_s(out, chars, L"Hosting on this network as %s. Router port open failed.", share[0] ? share : addresses);
+        swprintf_s(out, chars, L"Hosting. Router port open failed. Try %s", addresses);
     }
 }
 
@@ -3490,7 +3851,7 @@ void GameWindow::openNetworkView() {
     CreateWindowExW(
         WS_EX_APPWINDOW, L"Project1NetworkView", L"Network",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        game.left + 48, game.top + 72, 460, 360,
+        game.left + 48, game.top + 72, 460, 400,
         m_hwnd, nullptr, m_instance, this);
     if (m_netHwnd) {
         ShowWindow(m_netHwnd, SW_SHOW);
@@ -3523,7 +3884,7 @@ LRESULT GameWindow::handleNet(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         swprintf_s(portText, L"%d", m_netPort);
         MultiByteToWideChar(CP_UTF8, 0, m_netHost, -1, hostText, 64);
         CreateWindowExW(0, L"STATIC", L"Player ID", WS_CHILD | WS_VISIBLE, 16, 16, 80, 20, hwnd, nullptr, m_instance, nullptr);
-        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", idText, WS_CHILD | WS_VISIBLE | ES_NUMBER, 110, 14, 200, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5001)), m_instance, nullptr);
+        CreateWindowExW(0, L"STATIC", idText, WS_CHILD | WS_VISIBLE, 110, 16, 200, 20, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5001)), m_instance, nullptr);
         CreateWindowExW(0, L"STATIC", L"Port", WS_CHILD | WS_VISIBLE, 16, 50, 80, 20, hwnd, nullptr, m_instance, nullptr);
         CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", portText, WS_CHILD | WS_VISIBLE | ES_NUMBER, 110, 48, 200, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5002)), m_instance, nullptr);
         CreateWindowExW(0, L"STATIC", L"Join", WS_CHILD | WS_VISIBLE, 16, 84, 80, 20, hwnd, nullptr, m_instance, nullptr);
@@ -3534,16 +3895,11 @@ LRESULT GameWindow::handleNet(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateWindowExW(0, L"BUTTON", L"Connect", WS_CHILD | WS_VISIBLE, 104, 156, 80, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5005)), m_instance, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Copy", WS_CHILD | WS_VISIBLE, 192, 156, 80, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5008)), m_instance, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Disconnect", WS_CHILD | WS_VISIBLE, 280, 156, 100, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5006)), m_instance, nullptr);
-        CreateWindowExW(0, L"STATIC", L"Press Host. The game opens the router port and fills Share.", WS_CHILD | WS_VISIBLE, 16, 200, 420, 72, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5007)), m_instance, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Press Host. Outside players use the Share address.", WS_CHILD | WS_VISIBLE, 16, 200, 420, 120, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5007)), m_instance, nullptr);
         return 0;
     }
     case WM_COMMAND: {
         wchar_t text[64] = {};
-        GetWindowTextW(GetDlgItem(hwnd, 5001), text, 16);
-        m_playerId = _wtoi(text);
-        if (m_playerId < 1) {
-            m_playerId = 1;
-        }
         GetWindowTextW(GetDlgItem(hwnd, 5002), text, 16);
         m_netPort = _wtoi(text);
         if (m_netPort < 1 || m_netPort > 65535) {
@@ -3588,8 +3944,12 @@ LRESULT GameWindow::handleNet(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd, int showCommand) {
     enableDpiAwareness();
+    if (cmd && wcsstr(cmd, L"--allow-firewall")) {
+        return authorizeGameFirewall() ? 0 : 1;
+    }
+    ensureOutsideFirewallAccess();
 
     GameWindow window;
     if (!window.create(instance)) {

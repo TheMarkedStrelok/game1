@@ -151,6 +151,7 @@ private:
     bool settingsDifferFromFile() const;
     void startNetwork();
     void stopNetwork();
+    void assignPlayerId();
     void requestFirewallAccess();
     void releaseFirewallSocket();
     void hostGame();
