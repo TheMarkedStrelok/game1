@@ -7965,6 +7965,10 @@ bool writeBinaryFile(const wchar_t* path, const std::string& data) {
     if (!ensureParentDir(path)) {
         return false;
     }
+    const DWORD attrs = GetFileAttributesW(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY))) {
+        SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    }
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         return false;
@@ -10634,7 +10638,7 @@ void GameWindow::checkRepoFiles() {
     gameRootDir(root, MAX_PATH);
     std::vector<LocalSizeEntry> githubSizes;
     for (const RepoFile& file : g_repoFiles) {
-        if (file.path == "settings.ini") {
+        if (allowedLocalFile(file.path)) {
             continue;
         }
         LocalSizeEntry entry;
@@ -10644,7 +10648,7 @@ void GameWindow::checkRepoFiles() {
     }
     writeFileSizeLog(root, githubSizes);
     for (const RepoFile& file : g_repoFiles) {
-        if (file.path == "settings.ini") {
+        if (allowedLocalFile(file.path)) {
             continue;
         }
         wchar_t relative[MAX_PATH] = {};
