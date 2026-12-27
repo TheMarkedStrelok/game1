@@ -150,6 +150,8 @@ cbuffer Frame : register(b0) {
     float2 sunUV;
     float2 screenSize;
     row_major float4x4 reflectViewProj;
+    float cheapShade;
+    float3 cheapPad;
 };
 
 struct VSIn {
@@ -274,7 +276,7 @@ bool hitBuilding(float3 origin, float3 dir, float4 frame, Texture3D occ) {
         return false;
     }
     float t = max(tNear, 0.02);
-    [loop] for (int i = 0; i < 28; ++i) {
+    [loop] for (int i = 0; i < 16; ++i) {
         if (t > tFar) {
             break;
         }
@@ -283,15 +285,21 @@ bool hitBuilding(float3 origin, float3 dir, float4 frame, Texture3D occ) {
         if (occ.SampleLevel(shadowSamp, float3(uvw.x, uvw.z, uvw.y), 0).r > 0.5) {
             return true;
         }
-        t += 0.22;
+        t += 0.38;
     }
     return false;
 }
 
 float traceShadow(float3 world) {
+    float dist = length(world - camPos);
+    int steps = dist > 34.0 ? 10 : (dist > 16.0 ? 16 : 22);
+    float stride = 10.0 / max((float)steps, 1.0);
     float3 origin = world + sunDir * 0.10;
-    [loop] for (int s = 1; s <= 36; ++s) {
-        float3 p = origin + sunDir * (0.28 * s);
+    [loop] for (int s = 1; s <= 22; ++s) {
+        if (s > steps) {
+            break;
+        }
+        float3 p = origin + sunDir * (stride * s);
         if (p.x > -40.0 && p.x < 40.0 && p.z > -40.0 && p.z < 40.0) {
             if (p.y + 0.04 < sampleTerrain(p.x, p.z)) {
                 return 0.38;
@@ -316,7 +324,7 @@ float traceShadow(float3 world) {
             return 0.38;
         }
     }
-    if (hitBuilding(origin, sunDir, build0, buildTex0) || hitBuilding(origin, sunDir, build1, buildTex1)) {
+    if (dist < 46.0 && (hitBuilding(origin, sunDir, build0, buildTex0) || hitBuilding(origin, sunDir, build1, buildTex1))) {
         return 0.38;
     }
     return 1.0;
@@ -531,15 +539,15 @@ float4 PSMain(VSOut input) : SV_Target {
         float2 delta = sunUV - uv;
         float decay = 1.0;
         float3 rays = 0;
-        float2 stepUV = delta / 48.0;
+        float2 stepUV = delta / 24.0;
         float2 sampleUV = uv;
-        [loop] for (int i = 0; i < 48; ++i) {
+        [loop] for (int i = 0; i < 24; ++i) {
             sampleUV += stepUV;
             float3 tap = sceneTex.SampleLevel(linearSamp, saturate(sampleUV), 0).rgb;
             float lum = dot(tap, float3(0.30, 0.50, 0.20));
             float skyMask = saturate((lum - 0.78) * 2.2);
             rays += tap * skyMask * decay;
-            decay *= 0.955;
+            decay *= 0.912;
         }
         rays *= 0.008;
         float sunVisible = saturate(1.0 - length(sunUV - 0.5) * 0.15);
@@ -624,9 +632,13 @@ float4 PSMain(VSOut input) : SV_Target {
     if (dot(n, v) < 0.0) {
         n = -n;
     }
+    float3 albedo = input.color;
+    if (cheapShade > 0.5) {
+        float shade = saturate(0.40 + 0.60 * saturate(n.y));
+        return float4(graded(albedo * (0.52 + 0.48 * shade)), alpha);
+    }
     float roughness, metallic, ao, wet;
     sampleMask(input.world, input.color, n, roughness, metallic, ao, wet);
-    float3 albedo = input.color;
     float luma = dot(albedo, float3(0.299, 0.587, 0.114));
     float sat = max(albedo.r, max(albedo.g, albedo.b)) - min(albedo.r, min(albedo.g, albedo.b));
     bool house = inBuilding(input.world, build0) || inBuilding(input.world, build1);
@@ -635,21 +647,24 @@ float4 PSMain(VSOut input) : SV_Target {
         (luma > 0.24 && luma < 0.34 && albedo.r < 0.34));
     float dist = length(input.world - camPos);
     float nearDetail = saturate(1.0 - (dist - 10.0) / 28.0);
-    float detail = fbm3(input.world * 2.15);
-    albedo *= 0.992 + detail * 0.016 * nearDetail;
+    float detail = 0.5;
+    if (nearDetail > 0.02) {
+        detail = fbm3(input.world * 2.15);
+        albedo *= 0.992 + detail * 0.016 * nearDetail;
+    }
     bool foliage = !house && albedo.g > albedo.r + 0.06 && albedo.g > albedo.b;
-    if (rock) {
+    if (rock && nearDetail > 0.02) {
         float ridge = ridged3(input.world * 3.6);
         albedo *= 0.92 + ridge * 0.14 * nearDetail;
         albedo = lerp(albedo, albedo * float3(0.96, 0.95, 0.93), ridge * nearDetail);
         n = bumpNormal(n, input.world, ridge, 0.20 * nearDetail);
         roughness = 0.66 + (1.0 - ridge) * 0.08;
-    } else if (house) {
+    } else if (house && nearDetail > 0.02) {
         float h = houseHeight(input.world, n, input.color);
         albedo *= 0.95 + h * 0.06 * nearDetail;
         n = bumpNormal(n, input.world, h, 0.16 * nearDetail);
         roughness = lerp(0.76, 0.58, h);
-    } else {
+    } else if (nearDetail > 0.02) {
         n = bumpNormal(n, input.world, detail, 0.018 * nearDetail);
     }
     if (foliage) {
@@ -699,6 +714,8 @@ struct FrameCB {
     DirectX::XMFLOAT2 sunUV;
     DirectX::XMFLOAT2 screenSize;
     DirectX::XMFLOAT4X4 reflectViewProj;
+    float cheapShade;
+    float cheapPad[3];
 };
 
 static_assert(sizeof(FrameCB) % 16 == 0, "frame constant buffer alignment");
@@ -2021,8 +2038,8 @@ bool GameWindow::createEffectTargets() {
         FAILED(m_device->CreateShaderResourceView(m_sceneTex.Get(), nullptr, &m_sceneSRV))) {
         return false;
     }
-    const UINT reflectW = static_cast<UINT>(m_clientW > 0 ? m_clientW : 1);
-    const UINT reflectH = static_cast<UINT>(m_clientH > 0 ? m_clientH : 1);
+    const UINT reflectW = static_cast<UINT>(m_clientW > 2 ? m_clientW / 2 : 1);
+    const UINT reflectH = static_cast<UINT>(m_clientH > 2 ? m_clientH / 2 : 1);
     D3D11_TEXTURE2D_DESC reflectDesc = sceneDesc;
     reflectDesc.Width = reflectW;
     reflectDesc.Height = reflectH;
@@ -7273,6 +7290,7 @@ void GameWindow::renderPlanarReflection() {
     DirectX::XMStoreFloat3(&frame.camUp, up);
     frame.clipWater = 1.0f;
     frame.waterY = waterY;
+    frame.cheapShade = 1.0f;
     frame.sky = 0.0f;
     g_drawFrame = frame;
     if (SUCCEEDED(m_context->Map(m_frameCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -7287,8 +7305,8 @@ void GameWindow::renderPlanarReflection() {
     m_context->ClearDepthStencilView(m_reflectDSV.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
     m_context->OMSetRenderTargets(1, m_reflectRTV.GetAddressOf(), m_reflectDSV.Get());
     D3D11_VIEWPORT viewport{};
-    viewport.Width = static_cast<float>(m_clientW > 0 ? m_clientW : 1);
-    viewport.Height = static_cast<float>(m_clientH > 0 ? m_clientH : 1);
+    viewport.Width = static_cast<float>(m_clientW > 2 ? m_clientW / 2 : 1);
+    viewport.Height = static_cast<float>(m_clientH > 2 ? m_clientH / 2 : 1);
     viewport.MaxDepth = 1.0f;
     m_context->RSSetViewports(1, &viewport);
     ID3D11ShaderResourceView* views[7] = {
@@ -7548,6 +7566,7 @@ void GameWindow::render() {
         m_pbrMaskSRV.Get(), m_reflectSRV.Get(), nullptr};
     m_context->PSSetShaderResources(0, 7, shadowViews);
     frame.clipWater = 0.0f;
+    frame.cheapShade = 0.0f;
     DirectX::XMStoreFloat4x4(&frame.viewProj, viewProj);
     frame.camPos = {eyeXf, eyeYf, eyeZf};
     DirectX::XMStoreFloat3(&frame.camForward, forward);

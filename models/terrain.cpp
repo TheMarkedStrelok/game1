@@ -1109,7 +1109,7 @@ void sceneryBuildMesh(Vertex* vertices, unsigned capacity, unsigned& vertexCount
             if (riverDistance(x, z) < terrainRiverHalfWidth(x) + 1.4f) {
                 continue;
             }
-            if (hash2(gx * 5 + 3, gz * 7 - 8) < 0.18f) {
+            if (hash2(gx * 5 + 3, gz * 7 - 8) < 0.34f) {
                 continue;
             }
             TerrainSupport support = terrainSupport(x, z);
@@ -1126,7 +1126,7 @@ void sceneryBuildMesh(Vertex* vertices, unsigned capacity, unsigned& vertexCount
                 grassB = 0.16f * shade;
             }
             addGrassBlade(vertices, capacity, vertexCount, x, y, z, yaw, bladeH, grassR, grassG, grassB);
-            if (hash2(gx + 19, gz - 6) > 0.55f) {
+            if (hash2(gx + 19, gz - 6) > 0.74f) {
                 addGrassBlade(vertices, capacity, vertexCount, x + 0.08f, y, z - 0.05f, yaw + 0.9f, bladeH * 0.82f, grassR * 0.90f, grassG * 0.92f, grassB * 0.88f);
             }
         }
