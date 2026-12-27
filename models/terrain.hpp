@@ -26,7 +26,8 @@ struct TerrainSupport {
     float height;
 };
 
-inline constexpr unsigned kSceneryVertexCapacity = 360000;
+inline constexpr unsigned kSceneryVertexCapacity = 1200000;
+inline constexpr unsigned kWaterVertexCapacity = 16384;
 inline constexpr int kShadowBoxMax = 512;
 inline constexpr int kBuildOccNX = 21;
 inline constexpr int kBuildOccNY = 13;
@@ -46,6 +47,9 @@ float terrainRiverHalfWidth(float x);
 void scenerySetWeather(int weather);
 void sceneryBuildMesh(Vertex* vertices, unsigned capacity, unsigned& vertexCount);
 void sceneryBuildLeaves(Vertex* vertices, unsigned capacity, unsigned& vertexCount);
+void sceneryBuildWaterMesh(Vertex* vertices, unsigned capacity, unsigned& vertexCount);
+float sceneryWaterHeight(float x);
+void terrainFillPbrMask(unsigned char* rgba);
 bool sceneryUpdate(float dt);
 bool sceneryMeshDirty();
 bool sceneryBlocksMove(float x, float feetY, float z);

@@ -124,15 +124,9 @@ void litColor(float height, int layer, float nx, float ny, float nz, float river
         g = 0.42f;
         b = 0.26f;
     }
-
-    float ndotl = nx * kSunDirX + ny * kSunDirY + nz * kSunDirZ;
-    if (ndotl < 0.0f) {
-        ndotl = 0.0f;
-    }
-    const float light = 0.34f + 0.66f * ndotl;
-    r *= light;
-    g *= light;
-    b *= light;
+    (void)nx;
+    (void)ny;
+    (void)nz;
 }
 
 }  // namespace
@@ -342,23 +336,9 @@ void pushVert(Vertex* vertices, unsigned capacity, unsigned& count, float x, flo
 void pushTri(Vertex* vertices, unsigned capacity, unsigned& count,
              float x0, float y0, float z0, float x1, float y1, float z1, float x2, float y2, float z2,
              float r, float g, float b) {
-    float nx = (y1 - y0) * (z2 - z0) - (z1 - z0) * (y2 - y0);
-    float ny = (z1 - z0) * (x2 - x0) - (x1 - x0) * (z2 - z0);
-    float nz = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-    const float length = std::sqrt(nx * nx + ny * ny + nz * nz);
-    if (length > 0.0001f) {
-        nx /= length;
-        ny /= length;
-        nz /= length;
-    }
-    float ndotl = nx * kSunDirX + ny * kSunDirY + nz * kSunDirZ;
-    if (ndotl < 0.0f) {
-        ndotl = 0.0f;
-    }
-    const float light = 0.36f + 0.64f * ndotl;
-    pushVert(vertices, capacity, count, x0, y0, z0, r * light, g * light, b * light);
-    pushVert(vertices, capacity, count, x1, y1, z1, r * light, g * light, b * light);
-    pushVert(vertices, capacity, count, x2, y2, z2, r * light, g * light, b * light);
+    pushVert(vertices, capacity, count, x0, y0, z0, r, g, b);
+    pushVert(vertices, capacity, count, x1, y1, z1, r, g, b);
+    pushVert(vertices, capacity, count, x2, y2, z2, r, g, b);
 }
 
 void addBox(Vertex* vertices, unsigned capacity, unsigned& count, float x, float y, float z, float hx, float hy, float hz, float yaw, float r, float g, float b) {
@@ -411,7 +391,7 @@ void transformTreeVerts(Vertex* vertices, unsigned start, unsigned count, const 
 }
 
 void addCone(Vertex* vertices, unsigned capacity, unsigned& count, float x, float y, float z, float radius, float height, float r, float g, float b) {
-    const int sides = 7;
+    const int sides = 14;
     for (int i = 0; i < sides; ++i) {
         const float a0 = static_cast<float>(i) * 6.2831853f / static_cast<float>(sides);
         const float a1 = static_cast<float>(i + 1) * 6.2831853f / static_cast<float>(sides);
@@ -424,16 +404,198 @@ void addCone(Vertex* vertices, unsigned capacity, unsigned& count, float x, floa
     }
 }
 
+float treeRand(const SceneryProp& prop, int salt) {
+    const int ix = static_cast<int>(std::floor(prop.x * 17.0f));
+    const int iz = static_cast<int>(std::floor(prop.z * 17.0f));
+    return hash2(ix + salt * 19, iz - salt * 29);
+}
+
+void limbBasis(float dx, float dy, float dz, float& ax, float& ay, float& az, float& bx, float& by, float& bz) {
+    float ux = 0.0f;
+    float uy = 1.0f;
+    float uz = 0.0f;
+    if (std::fabs(dy) > 0.92f) {
+        ux = 1.0f;
+        uy = 0.0f;
+    }
+    ax = dy * uz - dz * uy;
+    ay = dz * ux - dx * uz;
+    az = dx * uy - dy * ux;
+    const float al = std::sqrt(ax * ax + ay * ay + az * az);
+    const float invA = al > 0.0001f ? 1.0f / al : 1.0f;
+    ax *= invA;
+    ay *= invA;
+    az *= invA;
+    bx = dy * az - dz * ay;
+    by = dz * ax - dx * az;
+    bz = dx * ay - dy * ax;
+}
+
+void addLimb(Vertex* vertices, unsigned capacity, unsigned& count,
+             float x0, float y0, float z0, float x1, float y1, float z1,
+             float r0, float r1, float cr, float cg, float cb) {
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float dz = z1 - z0;
+    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 0.001f) {
+        return;
+    }
+    dx /= len;
+    dy /= len;
+    dz /= len;
+    float ax, ay, az, bx, by, bz;
+    limbBasis(dx, dy, dz, ax, ay, az, bx, by, bz);
+    const int sides = 5;
+    for (int i = 0; i < sides; ++i) {
+        const float a0 = static_cast<float>(i) * 6.2831853f / static_cast<float>(sides);
+        const float a1 = static_cast<float>(i + 1) * 6.2831853f / static_cast<float>(sides);
+        const float c0 = std::cos(a0);
+        const float s0 = std::sin(a0);
+        const float c1 = std::cos(a1);
+        const float s1 = std::sin(a1);
+        const float x00 = x0 + (ax * c0 + bx * s0) * r0;
+        const float y00 = y0 + (ay * c0 + by * s0) * r0;
+        const float z00 = z0 + (az * c0 + bz * s0) * r0;
+        const float x01 = x0 + (ax * c1 + bx * s1) * r0;
+        const float y01 = y0 + (ay * c1 + by * s1) * r0;
+        const float z01 = z0 + (az * c1 + bz * s1) * r0;
+        const float x10 = x1 + (ax * c0 + bx * s0) * r1;
+        const float y10 = y1 + (ay * c0 + by * s0) * r1;
+        const float z10 = z1 + (az * c0 + bz * s0) * r1;
+        const float x11 = x1 + (ax * c1 + bx * s1) * r1;
+        const float y11 = y1 + (ay * c1 + by * s1) * r1;
+        const float z11 = z1 + (az * c1 + bz * s1) * r1;
+        pushTri(vertices, capacity, count, x00, y00, z00, x10, y10, z10, x11, y11, z11, cr, cg, cb);
+        pushTri(vertices, capacity, count, x00, y00, z00, x11, y11, z11, x01, y01, z01, cr * 0.92f, cg * 0.92f, cb * 0.92f);
+    }
+}
+
+void addLeafCard(Vertex* vertices, unsigned capacity, unsigned& count,
+                 float x, float y, float z, float yaw, float tilt, float size, float r, float g, float b) {
+    const float cs = std::cos(yaw);
+    const float sn = std::sin(yaw);
+    const float ct = std::cos(tilt);
+    const float st = std::sin(tilt);
+    const float hx = cs * size * 0.42f;
+    const float hz = sn * size * 0.42f;
+    const float tx = sn * size * ct;
+    const float ty = size * st;
+    const float tz = cs * size * ct;
+    pushTri(vertices, capacity, count, x - hx, y, z - hz, x + hx, y, z + hz, x + tx, y + ty, z + tz, r, g, b);
+    pushTri(vertices, capacity, count, x - hx, y, z - hz, x + tx, y + ty, z + tz, x - tx * 0.15f, y + ty * 0.55f, z - tz * 0.15f, r * 0.90f, g * 0.94f, b * 0.88f);
+}
+
+void growBranch(Vertex* vertices, unsigned capacity, unsigned& count, const SceneryProp& prop, bool leaves,
+                float x, float y, float z, float dx, float dy, float dz, float length, float radius, int depth, int salt) {
+    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 0.001f || length < 0.04f || radius < 0.012f) {
+        return;
+    }
+    dx /= len;
+    dy /= len;
+    dz /= len;
+    const float x1 = x + dx * length;
+    const float y1 = y + dy * length;
+    const float z1 = z + dz * length;
+    const float bark = 0.92f + treeRand(prop, salt) * 0.12f;
+    addLimb(vertices, capacity, count, x, y, z, x1, y1, z1, radius, radius * 0.62f, 0.34f * bark, 0.21f * bark, 0.10f * bark);
+    if (depth >= 4) {
+        if (!leaves) {
+            return;
+        }
+        const int leafCount = 9 + static_cast<int>(treeRand(prop, salt + 3) * 6.0f);
+        const float puff = 0.22f + treeRand(prop, salt + 4) * 0.16f;
+        for (int i = 0; i < leafCount; ++i) {
+            const float yaw = treeRand(prop, salt * 7 + i * 3) * 6.2831853f;
+            const float tilt = 0.18f + treeRand(prop, salt * 11 + i * 5) * 1.05f;
+            const float size = 0.22f + treeRand(prop, salt * 13 + i) * 0.16f;
+            const float ox = (treeRand(prop, salt + i * 17) - 0.5f) * puff * 2.1f;
+            const float oy = (treeRand(prop, salt + i * 19) - 0.5f) * puff * 1.5f;
+            const float oz = (treeRand(prop, salt + i * 23) - 0.5f) * puff * 2.1f;
+            const float shade = 0.82f + treeRand(prop, salt + i * 29) * 0.26f;
+            addLeafCard(vertices, capacity, count, x1 + ox, y1 + oy, z1 + oz, yaw, tilt, size,
+                        0.15f * shade, 0.46f * shade, 0.14f * shade);
+            addLeafCard(vertices, capacity, count, x1 + ox, y1 + oy, z1 + oz, yaw + 1.5707963f, tilt * 0.72f, size * 0.88f,
+                        0.13f * shade, 0.42f * shade, 0.13f * shade);
+        }
+        return;
+    }
+    if (leaves && depth >= 3) {
+        const int fill = 3 + static_cast<int>(treeRand(prop, salt + 6) * 3.0f);
+        for (int i = 0; i < fill; ++i) {
+            const float along = 0.45f + treeRand(prop, salt + i * 9) * 0.50f;
+            const float yaw = treeRand(prop, salt * 5 + i * 4) * 6.2831853f;
+            const float shade = 0.84f + treeRand(prop, salt + i * 15) * 0.22f;
+            addLeafCard(vertices, capacity, count,
+                        x + dx * length * along, y + dy * length * along, z + dz * length * along,
+                        yaw, 0.30f + treeRand(prop, salt + i * 21) * 0.80f,
+                        0.18f + treeRand(prop, salt + i * 27) * 0.12f,
+                        0.14f * shade, 0.44f * shade, 0.13f * shade);
+        }
+    }
+    const int kids = 2 + (treeRand(prop, salt + 5) > 0.38f ? 1 : 0);
+    for (int k = 0; k < kids; ++k) {
+        const float yaw = prop.yaw + treeRand(prop, salt * 3 + k * 7) * 6.2831853f;
+        const float out = 0.52f + treeRand(prop, salt + k * 11) * 0.46f;
+        const float up = 0.16f + treeRand(prop, salt + k * 13) * 0.34f;
+        float ndx = dx * 0.40f + std::cos(yaw) * out;
+        float ndy = dy * 0.28f + up;
+        float ndz = dz * 0.40f + std::sin(yaw) * out;
+        const float childLen = length * (0.66f + treeRand(prop, salt + k * 17) * 0.14f);
+        const float childRad = radius * (0.54f + treeRand(prop, salt + k * 19) * 0.08f);
+        growBranch(vertices, capacity, count, prop, leaves, x1, y1, z1, ndx, ndy, ndz, childLen, childRad, depth + 1, salt * 5 + k + 1);
+    }
+}
+
+void addFractalTree(Vertex* vertices, unsigned capacity, unsigned& count, const SceneryProp& prop, bool includeTrunk, bool leaves) {
+    const float trunkFrac = 0.26f + treeRand(prop, 2) * 0.12f;
+    const float trunkTop = prop.y + prop.height * trunkFrac;
+    const float leanX = (treeRand(prop, 6) - 0.5f) * 0.10f;
+    const float leanZ = (treeRand(prop, 7) - 0.5f) * 0.10f;
+    if (includeTrunk) {
+        addLimb(vertices, capacity, count, prop.x, prop.y, prop.z, prop.x + leanX, trunkTop, prop.z + leanZ,
+                prop.radius, prop.radius * 0.74f, 0.36f, 0.22f, 0.10f);
+    }
+    growBranch(vertices, capacity, count, prop, leaves, prop.x + leanX, trunkTop, prop.z + leanZ,
+               leanX * 2.0f, 1.0f, leanZ * 2.0f,
+               prop.height * (0.30f + treeRand(prop, 9) * 0.10f), prop.radius * 0.70f, 0, 1);
+    const int scaffolds = 4 + (treeRand(prop, 8) > 0.42f ? 1 : 0) + (treeRand(prop, 10) > 0.72f ? 1 : 0);
+    const float spread = 0.78f + treeRand(prop, 11) * 0.38f;
+    for (int i = 0; i < scaffolds; ++i) {
+        const float t = trunkFrac - 0.04f + static_cast<float>(i) * (0.10f + treeRand(prop, 12) * 0.04f);
+        const float y = prop.y + prop.height * (t < 0.22f ? 0.22f : t);
+        const float yaw = prop.yaw + static_cast<float>(i) * (6.2831853f / static_cast<float>(scaffolds)) + treeRand(prop, 20 + i) * 0.85f;
+        const float out = spread + treeRand(prop, 30 + i) * 0.28f;
+        const float rise = 0.10f + treeRand(prop, 40 + i) * 0.28f;
+        growBranch(vertices, capacity, count, prop, leaves, prop.x + leanX * 0.6f, y, prop.z + leanZ * 0.6f,
+                   std::cos(yaw) * out, rise, std::sin(yaw) * out,
+                   prop.height * (0.30f + treeRand(prop, 50 + i) * 0.12f), prop.radius * 0.50f, 1, 60 + i * 9);
+    }
+}
+
 void addGrassBlade(Vertex* vertices, unsigned capacity, unsigned& count, float x, float y, float z, float yaw, float height, float r, float g, float b) {
     const float cs = std::cos(yaw);
     const float sn = std::sin(yaw);
-    const float half = 0.035f + height * 0.04f;
+    const float half = 0.028f + height * 0.03f;
+    const float mid = 0.55f;
     const float tipX = x + sn * height * 0.18f;
     const float tipZ = z + cs * height * 0.18f;
-    pushTri(vertices, capacity, count, x - cs * half, y, z - sn * half, x + cs * half, y, z + sn * half, tipX, y + height, tipZ, r, g, b);
+    const float midX = x + sn * height * 0.08f;
+    const float midZ = z + cs * height * 0.08f;
+    const float midHalf = half * 0.62f;
+    pushTri(vertices, capacity, count, x - cs * half, y, z - sn * half, x + cs * half, y, z + sn * half, midX + cs * midHalf, y + height * mid, midZ + sn * midHalf, r, g, b);
+    pushTri(vertices, capacity, count, x - cs * half, y, z - sn * half, midX + cs * midHalf, y + height * mid, midZ + sn * midHalf, midX - cs * midHalf, y + height * mid, midZ - sn * midHalf, r, g, b);
+    pushTri(vertices, capacity, count, midX - cs * midHalf, y + height * mid, midZ - sn * midHalf, midX + cs * midHalf, y + height * mid, midZ + sn * midHalf, tipX, y + height, tipZ, r * 1.04f, g * 1.04f, b);
     const float cs2 = std::cos(yaw + 1.5707963f);
     const float sn2 = std::sin(yaw + 1.5707963f);
-    pushTri(vertices, capacity, count, x - cs2 * half, y, z - sn2 * half, x + cs2 * half, y, z + sn2 * half, tipX, y + height * 0.92f, tipZ, r * 0.90f, g * 0.94f, b * 0.88f);
+    const float tipX2 = x + sn2 * height * 0.16f;
+    const float tipZ2 = z + cs2 * height * 0.16f;
+    const float midX2 = x + sn2 * height * 0.07f;
+    const float midZ2 = z + cs2 * height * 0.07f;
+    pushTri(vertices, capacity, count, x - cs2 * half, y, z - sn2 * half, x + cs2 * half, y, z + sn2 * half, midX2 + cs2 * midHalf, y + height * mid, midZ2 + sn2 * midHalf, r * 0.90f, g * 0.94f, b * 0.88f);
+    pushTri(vertices, capacity, count, x - cs2 * half, y, z - sn2 * half, midX2 + cs2 * midHalf, y + height * mid, midZ2 + sn2 * midHalf, midX2 - cs2 * midHalf, y + height * mid, midZ2 - sn2 * midHalf, r * 0.90f, g * 0.94f, b * 0.88f);
+    pushTri(vertices, capacity, count, midX2 - cs2 * midHalf, y + height * mid, midZ2 - sn2 * midHalf, midX2 + cs2 * midHalf, y + height * mid, midZ2 + sn2 * midHalf, tipX2, y + height * 0.92f, tipZ2, r * 0.94f, g * 0.98f, b * 0.90f);
 }
 
 void addRock(Vertex* vertices, unsigned capacity, unsigned& count, const SceneryProp& rock) {
@@ -891,61 +1053,32 @@ void sceneryReset() {
     }
 }
 
+float sceneryWaterHeight(float x) {
+    const float z = terrainRiverCenterZ(x);
+    const float w = terrainRiverHalfWidth(x) * 0.98f;
+    const float slope = (terrainRiverCenterZ(x + 0.6f) - terrainRiverCenterZ(x - 0.6f)) / 1.2f;
+    const float len = std::sqrt(1.0f + slope * slope);
+    const float nx = -slope / len;
+    const float nz = 1.0f / len;
+    const float bed = terrainBaseHeight(x, z);
+    const float bank = terrainBaseHeight(x + nx * (w + 1.6f), z + nz * (w + 1.6f));
+    float rise = bank - bed;
+    if (rise < 0.70f) {
+        rise = 0.70f;
+    }
+    return bed + rise * 0.82f;
+}
+
 void sceneryBuildMesh(Vertex* vertices, unsigned capacity, unsigned& vertexCount) {
     vertexCount = 0;
-    const int segments = 160;
-    const float startX = -kTerrainHalf - 14.0f;
-    const float endX = kTerrainHalf + 14.0f;
-    for (int i = 0; i < segments; ++i) {
-        const float x0 = startX + (endX - startX) * static_cast<float>(i) / static_cast<float>(segments);
-        const float x1 = startX + (endX - startX) * static_cast<float>(i + 1) / static_cast<float>(segments);
-        const float z0 = terrainRiverCenterZ(x0);
-        const float z1 = terrainRiverCenterZ(x1);
-        const float w0 = terrainRiverHalfWidth(x0) * 0.98f;
-        const float w1 = terrainRiverHalfWidth(x1) * 0.98f;
-        const float slope0 = (terrainRiverCenterZ(x0 + 0.6f) - terrainRiverCenterZ(x0 - 0.6f)) / 1.2f;
-        const float slope1 = (terrainRiverCenterZ(x1 + 0.6f) - terrainRiverCenterZ(x1 - 0.6f)) / 1.2f;
-        const float len0 = std::sqrt(1.0f + slope0 * slope0);
-        const float len1 = std::sqrt(1.0f + slope1 * slope1);
-        const float nx0 = -slope0 / len0;
-        const float nz0 = 1.0f / len0;
-        const float nx1 = -slope1 / len1;
-        const float nz1 = 1.0f / len1;
-        const float bed0 = terrainBaseHeight(x0, z0);
-        const float bed1 = terrainBaseHeight(x1, z1);
-        const float bank0 = terrainBaseHeight(x0 + nx0 * (w0 + 1.6f), z0 + nz0 * (w0 + 1.6f));
-        const float bank1 = terrainBaseHeight(x1 + nx1 * (w1 + 1.6f), z1 + nz1 * (w1 + 1.6f));
-        float rise0 = bank0 - bed0;
-        float rise1 = bank1 - bed1;
-        if (rise0 < 0.70f) {
-            rise0 = 0.70f;
-        }
-        if (rise1 < 0.70f) {
-            rise1 = 0.70f;
-        }
-        const float y0 = bed0 + rise0 * 0.82f;
-        const float y1 = bed1 + rise1 * 0.82f;
-        const float lx0 = x0 - nx0 * w0;
-        const float lz0 = z0 - nz0 * w0;
-        const float rx0 = x0 + nx0 * w0;
-        const float rz0 = z0 + nz0 * w0;
-        const float lx1 = x1 - nx1 * w1;
-        const float lz1 = z1 - nz1 * w1;
-        const float rx1 = x1 + nx1 * w1;
-        const float rz1 = z1 + nz1 * w1;
-        const float shade = 0.92f + 0.08f * std::sin(x0 * 0.2f);
-        pushTri(vertices, capacity, vertexCount, lx0, y0, lz0, lx1, y1, lz1, rx0, y0, rz0, 0.16f * shade, 0.46f * shade, 0.78f * shade);
-        pushTri(vertices, capacity, vertexCount, rx0, y0, rz0, lx1, y1, lz1, rx1, y1, rz1, 0.20f * shade, 0.52f * shade, 0.84f * shade);
-    }
-
     for (const SceneryProp& prop : g_props) {
         if (prop.kind == 0) {
             const unsigned start = vertexCount;
-            const float stumpH = g_weather == 1 ? prop.height * 0.22f : prop.height * 0.55f;
-            addBox(vertices, capacity, vertexCount, prop.x, prop.y, prop.z, prop.radius, stumpH, prop.radius, prop.yaw, 0.36f, 0.22f, 0.10f);
+            const float stumpH = g_weather == 1 ? prop.height * 0.22f : prop.height * (0.26f + treeRand(prop, 2) * 0.12f);
+            addLimb(vertices, capacity, vertexCount, prop.x, prop.y, prop.z, prop.x, prop.y + stumpH, prop.z,
+                    prop.radius, prop.radius * (g_weather == 1 ? 0.92f : 0.74f), 0.36f, 0.22f, 0.10f);
             if (g_weather != 1 && prop.fall < 1.0f) {
-                addCone(vertices, capacity, vertexCount, prop.x, prop.y + prop.height * 0.38f, prop.z, prop.radius * 4.2f, prop.height * 0.42f, 0.16f, 0.42f, 0.16f);
-                addCone(vertices, capacity, vertexCount, prop.x, prop.y + prop.height * 0.62f, prop.z, prop.radius * 3.1f, prop.height * 0.40f, 0.18f, 0.50f, 0.18f);
+                addFractalTree(vertices, capacity, vertexCount, prop, false, true);
             }
             transformTreeVerts(vertices, start, vertexCount, prop);
         } else if (prop.kind == 1) {
@@ -1012,8 +1145,7 @@ void sceneryBuildLeaves(Vertex* vertices, unsigned capacity, unsigned& vertexCou
             continue;
         }
         const unsigned start = vertexCount;
-        addCone(vertices, capacity, vertexCount, prop.x, prop.y + prop.height * 0.38f, prop.z, prop.radius * 4.2f, prop.height * 0.42f, 0.16f, 0.42f, 0.16f);
-        addCone(vertices, capacity, vertexCount, prop.x, prop.y + prop.height * 0.62f, prop.z, prop.radius * 3.1f, prop.height * 0.40f, 0.18f, 0.50f, 0.18f);
+        addFractalTree(vertices, capacity, vertexCount, prop, false, true);
         transformTreeVerts(vertices, start, vertexCount, prop);
     }
 }
@@ -1081,6 +1213,101 @@ void terrainFillHeights(float* heights) {
     }
 }
 
+void terrainFillPbrMask(unsigned char* rgba) {
+    if (!rgba) {
+        return;
+    }
+    for (int z = 0; z < kTerrainVerts; ++z) {
+        for (int x = 0; x < kTerrainVerts; ++x) {
+            const int left = x > 0 ? x - 1 : x;
+            const int right = x + 1 < kTerrainVerts ? x + 1 : x;
+            const int down = z > 0 ? z - 1 : z;
+            const int up = z + 1 < kTerrainVerts ? z + 1 : z;
+            float nx = vertexHeight(left, z) - vertexHeight(right, z);
+            float ny = 2.0f * kStep;
+            float nz = vertexHeight(x, down) - vertexHeight(x, up);
+            const float length = std::sqrt(nx * nx + ny * ny + nz * nz);
+            ny /= length > 0.0001f ? length : 1.0f;
+            const float slope = 1.0f - ny;
+            const float height = vertexHeight(x, z);
+            const float wx = -kTerrainHalf + static_cast<float>(x) * kStep;
+            const float wz = -kTerrainHalf + static_cast<float>(z) * kStep;
+            const float riverDist = riverDistance(wx, wz);
+            const float riverHalf = terrainRiverHalfWidth(wx);
+            const int layer = g_layer[x][z];
+
+            float roughness = 0.86f;
+            float metallic = 0.0f;
+            float ao = 0.92f - slope * 0.28f;
+            float wet = 0.0f;
+            if (layer >= 4) {
+                roughness = 0.52f;
+                ao = 0.78f;
+            } else if (layer >= 2) {
+                roughness = 0.74f;
+            } else if (layer >= 1) {
+                roughness = 0.80f;
+            } else if (height > 2.2f) {
+                roughness = 0.58f;
+            }
+            if (slope > 0.28f) {
+                roughness = roughness * 0.72f + 0.48f * 0.28f;
+            }
+            if (riverDist < riverHalf) {
+                roughness = 0.38f;
+                wet = 1.0f;
+                ao = 0.70f;
+            } else if (riverDist < riverHalf + 2.2f) {
+                const float t = 1.0f - (riverDist - riverHalf) / 2.2f;
+                roughness = roughness * (1.0f - t) + 0.42f * t;
+                wet = t;
+            }
+            if (ao < 0.45f) {
+                ao = 0.45f;
+            }
+            unsigned char* pixel = rgba + (z * kTerrainVerts + x) * 4;
+            pixel[0] = static_cast<unsigned char>(roughness * 255.0f + 0.5f);
+            pixel[1] = static_cast<unsigned char>(metallic * 255.0f + 0.5f);
+            pixel[2] = static_cast<unsigned char>(ao * 255.0f + 0.5f);
+            pixel[3] = static_cast<unsigned char>(wet * 255.0f + 0.5f);
+        }
+    }
+}
+
+void sceneryBuildWaterMesh(Vertex* vertices, unsigned capacity, unsigned& vertexCount) {
+    vertexCount = 0;
+    const int along = 192;
+    const int across = 12;
+    const float startX = -kTerrainHalf - 14.0f;
+    const float endX = kTerrainHalf + 14.0f;
+    auto point = [&](float x, float side, float& ox, float& oy, float& oz) {
+        const float z = terrainRiverCenterZ(x);
+        const float w = terrainRiverHalfWidth(x) * 0.98f;
+        const float slope = (terrainRiverCenterZ(x + 0.6f) - terrainRiverCenterZ(x - 0.6f)) / 1.2f;
+        const float len = std::sqrt(1.0f + slope * slope);
+        const float nx = -slope / len;
+        const float nz = 1.0f / len;
+        ox = x + nx * w * side;
+        oz = z + nz * w * side;
+        oy = sceneryWaterHeight(x);
+    };
+    for (int i = 0; i < along; ++i) {
+        const float x0 = startX + (endX - startX) * static_cast<float>(i) / static_cast<float>(along);
+        const float x1 = startX + (endX - startX) * static_cast<float>(i + 1) / static_cast<float>(along);
+        for (int j = 0; j < across; ++j) {
+            const float s0 = -1.0f + 2.0f * static_cast<float>(j) / static_cast<float>(across);
+            const float s1 = -1.0f + 2.0f * static_cast<float>(j + 1) / static_cast<float>(across);
+            float x00, y00, z00, x10, y10, z10, x01, y01, z01, x11, y11, z11;
+            point(x0, s0, x00, y00, z00);
+            point(x1, s0, x10, y10, z10);
+            point(x0, s1, x01, y01, z01);
+            point(x1, s1, x11, y11, z11);
+            pushTri(vertices, capacity, vertexCount, x00, y00, z00, x10, y10, z10, x01, y01, z01, 0.08f, 0.28f, 0.42f);
+            pushTri(vertices, capacity, vertexCount, x01, y01, z01, x10, y10, z10, x11, y11, z11, 0.08f, 0.28f, 0.42f);
+        }
+    }
+}
+
 int sceneryFillShadowBoxes(float* boxes, int maxBoxes) {
     if (!boxes || maxBoxes <= 0) {
         return 0;
@@ -1094,13 +1321,13 @@ int sceneryFillShadowBoxes(float* boxes, int maxBoxes) {
         float hz = prop.radius;
         float hy = prop.height;
         if (prop.kind == 0) {
-            hx = g_weather == 1 ? prop.radius : prop.radius * 4.2f;
+            hx = g_weather == 1 ? prop.radius : prop.height * 0.78f;
             hz = hx;
             hy = g_weather == 1 ? prop.height * 0.22f : prop.height;
             if (prop.fall > 0.0f) {
                 hx = prop.height;
                 hz = prop.height;
-                hy = prop.radius * 4.2f;
+                hy = prop.height * 0.78f;
             }
         } else if (prop.kind >= 2) {
             hx = prop.hx;

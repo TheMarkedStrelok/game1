@@ -144,7 +144,12 @@ cbuffer Frame : register(b0) {
     float3 camPos;
     float weather;
     float alpha;
-    float alphaPad[3];
+    float time;
+    float waterY;
+    float clipWater;
+    float2 sunUV;
+    float2 screenSize;
+    row_major float4x4 reflectViewProj;
 };
 
 struct VSIn {
@@ -158,10 +163,45 @@ struct VSOut {
     float3 world : TEXCOORD0;
 };
 
+void gerstner(float2 xz, float t, out float3 disp, out float3 nrm) {
+    disp = 0;
+    float3 tangent = float3(1, 0, 0);
+    float3 binormal = float3(0, 0, 1);
+    float2 dirs[4] = { normalize(float2(1.0, 0.18)), normalize(float2(0.82, -0.34)), normalize(float2(0.55, 0.62)), normalize(float2(-0.22, 0.96)) };
+    float amps[4] = { 0.070, 0.046, 0.028, 0.018 };
+    float lens[4] = { 7.4, 4.6, 2.8, 1.7 };
+    float spes[4] = { 1.35, 1.70, 2.10, 2.55 };
+    float steeps[4] = { 0.42, 0.36, 0.30, 0.24 };
+    [unroll] for (int i = 0; i < 4; ++i) {
+        float k = 6.2831853 / lens[i];
+        float phase = k * (dot(dirs[i], xz) - spes[i] * t);
+        float s = sin(phase);
+        float c = cos(phase);
+        float a = amps[i];
+        float q = steeps[i];
+        disp.x += q * a * dirs[i].x * c;
+        disp.z += q * a * dirs[i].y * c;
+        disp.y += a * s;
+        tangent += float3(-q * dirs[i].x * dirs[i].x * k * a * s, dirs[i].x * k * a * c, -q * dirs[i].x * dirs[i].y * k * a * s);
+        binormal += float3(-q * dirs[i].x * dirs[i].y * k * a * s, dirs[i].y * k * a * c, -q * dirs[i].y * dirs[i].y * k * a * s);
+    }
+    nrm = normalize(cross(binormal, tangent));
+}
+
 VSOut VSMain(VSIn input) {
     VSOut o;
     o.world = input.pos;
-    if (sky > 2.5) {
+    if (sky > 4.5) {
+        o.pos = float4(input.pos.xy, 0.0, 1.0);
+        o.color = input.color;
+    } else if (sky > 3.5) {
+        float3 disp;
+        float3 nrm;
+        gerstner(input.pos.xz, time, disp, nrm);
+        o.world = input.pos + disp;
+        o.pos = mul(float4(o.world, 1.0), viewProj);
+        o.color = nrm;
+    } else if (sky > 2.5) {
         o.pos = mul(float4(input.pos, 1.0), viewProj);
         o.color = input.color;
     } else if (sky > 1.5) {
@@ -181,7 +221,11 @@ Texture2D heightTex : register(t0);
 Texture3D buildTex0 : register(t1);
 Texture3D buildTex1 : register(t2);
 StructuredBuffer<float4> shadowBoxes : register(t3);
+Texture2D pbrMask : register(t4);
+Texture2D reflectTex : register(t5);
+Texture2D sceneTex : register(t6);
 SamplerState shadowSamp : register(s0);
+SamplerState linearSamp : register(s1);
 
 float3 graded(float3 color) {
     float luma = dot(color, float3(0.299, 0.587, 0.114));
@@ -278,7 +322,263 @@ float traceShadow(float3 world) {
     return 1.0;
 }
 
+float3 fresnelSchlick(float cosTheta, float3 f0) {
+    return f0 + (1.0 - f0) * pow(1.0 - saturate(cosTheta), 5.0);
+}
+
+float distributionGGX(float ndoth, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 0.0001);
+}
+
+float geometrySchlick(float ndotx, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return ndotx / max(ndotx * (1.0 - k) + k, 0.0001);
+}
+
+float3 pbrLight(float3 albedo, float3 n, float3 v, float roughness, float metallic, float ao, float shade) {
+    float3 l = sunDir;
+    float3 h = normalize(v + l);
+    float ndotl = saturate(dot(n, l));
+    float ndotv = saturate(dot(n, v));
+    float ndoth = saturate(dot(n, h));
+    float vdoth = saturate(dot(v, h));
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    float3 f = fresnelSchlick(vdoth, f0);
+    float d = distributionGGX(ndoth, max(roughness, 0.04));
+    float g = geometrySchlick(ndotv, roughness) * geometrySchlick(ndotl, roughness);
+    float3 spec = (d * g * f) / max(4.0 * ndotv * ndotl, 0.001);
+    float3 kd = (1.0 - f) * (1.0 - metallic);
+    float3 sunCol = float3(1.0, 0.93, 0.78) * (weather > 0.5 ? 0.42 : 1.0);
+    float3 ambient = albedo * (0.22 + 0.10 * n.y) * ao;
+    float3 lit = ambient + (kd * albedo / 3.14159265 + spec) * sunCol * ndotl * shade;
+    return lit;
+}
+
+void sampleMask(float3 world, float3 albedo, float3 n, out float roughness, out float metallic, out float ao, out float wet) {
+    roughness = 0.72;
+    metallic = 0.0;
+    ao = 1.0;
+    wet = 0.0;
+    if (world.x > -40.0 && world.x < 40.0 && world.z > -40.0 && world.z < 40.0) {
+        float2 uv = float2((world.x + 40.0) / 80.0, (world.z + 40.0) / 80.0);
+        float ground = sampleTerrain(world.x, world.z);
+        if (abs(world.y - ground) < 0.55) {
+            float4 mask = pbrMask.SampleLevel(linearSamp, uv, 0);
+            roughness = mask.r;
+            metallic = mask.g;
+            ao = mask.b;
+            wet = mask.a;
+            return;
+        }
+    }
+    float luma = dot(albedo, float3(0.299, 0.587, 0.114));
+    float sat = max(albedo.r, max(albedo.g, albedo.b)) - min(albedo.r, min(albedo.g, albedo.b));
+    if (sat < 0.08 && luma < 0.45) {
+        metallic = 0.72;
+        roughness = 0.34;
+    } else if (albedo.g > albedo.r + 0.08 && albedo.g > albedo.b) {
+        roughness = 0.84;
+    } else if (albedo.r > 0.30 && albedo.g > 0.18 && albedo.b < 0.20) {
+        roughness = 0.68;
+    }
+    ao = saturate(0.62 + 0.38 * n.y);
+}
+)"
+R"(
+float hash13(float3 p) {
+    p = frac(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+
+float valueNoise3(float3 p) {
+    float3 i = floor(p);
+    float3 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash13(i);
+    float n100 = hash13(i + float3(1, 0, 0));
+    float n010 = hash13(i + float3(0, 1, 0));
+    float n110 = hash13(i + float3(1, 1, 0));
+    float n001 = hash13(i + float3(0, 0, 1));
+    float n101 = hash13(i + float3(1, 0, 1));
+    float n011 = hash13(i + float3(0, 1, 1));
+    float n111 = hash13(i + float3(1, 1, 1));
+    float nx00 = lerp(n000, n100, f.x);
+    float nx10 = lerp(n010, n110, f.x);
+    float nx01 = lerp(n001, n101, f.x);
+    float nx11 = lerp(n011, n111, f.x);
+    return lerp(lerp(nx00, nx10, f.y), lerp(nx01, nx11, f.y), f.z);
+}
+
+float fbm3(float3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        v += valueNoise3(p) * a;
+        p = p * 2.03 + 17.1;
+        a *= 0.5;
+    }
+    return v;
+}
+
+float ridged3(float3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    float w = 1.0;
+    [unroll] for (int i = 0; i < 5; ++i) {
+        float n = 1.0 - abs(valueNoise3(p) * 2.0 - 1.0);
+        n *= n;
+        n *= w;
+        w = saturate(n * 1.6);
+        v += n * a;
+        p = p * 2.17 + 9.2;
+        a *= 0.52;
+    }
+    return v;
+}
+
+float3 bumpNormal(float3 n, float3 world, float height, float strength) {
+    float3 dpdx = ddx(world);
+    float3 dpdy = ddy(world);
+    float dhdx = ddx(height);
+    float dhdy = ddy(height);
+    float3 r1 = cross(dpdy, n);
+    float3 r2 = cross(n, dpdx);
+    float det = dot(dpdx, r1);
+    float3 grad = (dhdx * r1 + dhdy * r2) / max(abs(det), 0.00001) * sign(det);
+    return normalize(n - grad * strength);
+}
+
+bool inBuilding(float3 world, float4 frame) {
+    float cs = cos(frame.z);
+    float sn = sin(frame.z);
+    float dx = world.x - frame.x;
+    float dz = world.z - frame.y;
+    float3 local;
+    local.x = dx * cs + dz * sn;
+    local.y = world.y - frame.w;
+    local.z = -dx * sn + dz * cs;
+    return local.x > -4.55 && local.x < 4.55 && local.z > -3.75 && local.z < 4.10 && local.y > -0.70 && local.y < 5.10;
+}
+
+float luma3(float3 c) {
+    return dot(c, float3(0.299, 0.587, 0.114));
+}
+
+float3 fxaa(float2 uv) {
+    float2 texel = 1.0 / max(screenSize, float2(1.0, 1.0));
+    float3 rgbM = sceneTex.SampleLevel(linearSamp, uv, 0).rgb;
+    float3 rgbN = sceneTex.SampleLevel(linearSamp, uv + float2(0, -texel.y), 0).rgb;
+    float3 rgbS = sceneTex.SampleLevel(linearSamp, uv + float2(0, texel.y), 0).rgb;
+    float3 rgbW = sceneTex.SampleLevel(linearSamp, uv + float2(-texel.x, 0), 0).rgb;
+    float3 rgbE = sceneTex.SampleLevel(linearSamp, uv + float2(texel.x, 0), 0).rgb;
+    float lumaM = luma3(rgbM);
+    float lumaN = luma3(rgbN);
+    float lumaS = luma3(rgbS);
+    float lumaW = luma3(rgbW);
+    float lumaE = luma3(rgbE);
+    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    float range = lumaMax - lumaMin;
+    if (range < 0.16) {
+        return rgbM;
+    }
+    float3 rgbNW = sceneTex.SampleLevel(linearSamp, uv + float2(-texel.x, -texel.y), 0).rgb;
+    float3 rgbNE = sceneTex.SampleLevel(linearSamp, uv + float2(texel.x, -texel.y), 0).rgb;
+    float3 rgbSW = sceneTex.SampleLevel(linearSamp, uv + float2(-texel.x, texel.y), 0).rgb;
+    float3 rgbSE = sceneTex.SampleLevel(linearSamp, uv + float2(texel.x, texel.y), 0).rgb;
+    float2 dir;
+    dir.x = -((lumaN + lumaS) - 2.0 * lumaM) + ((luma3(rgbNW) + luma3(rgbSW)) - (luma3(rgbNE) + luma3(rgbSE))) * 0.5;
+    dir.y = ((lumaW + lumaE) - 2.0 * lumaM) + ((luma3(rgbNW) + luma3(rgbNE)) - (luma3(rgbSW) + luma3(rgbSE))) * 0.5;
+    dir = normalize(dir + 1e-5);
+    float3 rgbA = 0.5 * (
+        sceneTex.SampleLevel(linearSamp, uv + dir * texel * 0.5, 0).rgb +
+        sceneTex.SampleLevel(linearSamp, uv - dir * texel * 0.5, 0).rgb);
+    float3 rgbB = rgbA * 0.5 + 0.25 * (
+        sceneTex.SampleLevel(linearSamp, uv + dir * texel, 0).rgb +
+        sceneTex.SampleLevel(linearSamp, uv - dir * texel, 0).rgb);
+    float lumaB = luma3(rgbB);
+    float3 aa = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+    return lerp(rgbM, aa, 0.42);
+}
+
+float houseHeight(float3 world, float3 n, float3 albedo) {
+    float2 uv = abs(n.y) > 0.55 ? world.xz : (abs(n.x) > abs(n.z) ? world.zy : world.xy);
+    if (albedo.r > 0.50 && albedo.g > 0.45) {
+        uv *= 2.6;
+        float row = floor(uv.y);
+        uv.x += fmod(row, 2.0) * 0.5;
+        float2 f = frac(uv);
+        float mortar = smoothstep(0.0, 0.06, f.x) * smoothstep(0.0, 0.08, f.y) * smoothstep(0.0, 0.06, 1.0 - f.x) * smoothstep(0.0, 0.08, 1.0 - f.y);
+        return mortar * 0.85 + fbm3(world * 3.4) * 0.15;
+    }
+    if (albedo.r > 0.30 && albedo.g < 0.22) {
+        uv *= 3.8;
+        float tile = abs(frac(uv.x) - 0.5) + abs(frac(uv.y * 0.55) - 0.5);
+        return saturate(1.0 - tile) + fbm3(world * 4.0) * 0.12;
+    }
+    return fbm3(world * 5.2);
+}
+
 float4 PSMain(VSOut input) : SV_Target {
+    if (sky > 4.5) {
+        float2 uv = input.pos.xy / max(screenSize, float2(1.0, 1.0));
+        float3 scene = fxaa(uv);
+        float2 delta = sunUV - uv;
+        float decay = 1.0;
+        float3 rays = 0;
+        float2 stepUV = delta / 48.0;
+        float2 sampleUV = uv;
+        [loop] for (int i = 0; i < 48; ++i) {
+            sampleUV += stepUV;
+            float3 tap = sceneTex.SampleLevel(linearSamp, saturate(sampleUV), 0).rgb;
+            float lum = dot(tap, float3(0.30, 0.50, 0.20));
+            float skyMask = saturate((lum - 0.78) * 2.2);
+            rays += tap * skyMask * decay;
+            decay *= 0.955;
+        }
+        rays *= 0.008;
+        float sunVisible = saturate(1.0 - length(sunUV - 0.5) * 0.15);
+        float weatherFade = weather > 1.5 ? 0.18 : (weather > 0.5 ? 0.28 : 1.0);
+        float3 color = scene + rays * weatherFade * sunVisible * float3(1.0, 0.90, 0.68);
+        return float4(graded(color), 1.0);
+    }
+    if (sky > 3.5) {
+        float3 n = normalize(input.color);
+        float3 v = normalize(camPos - input.world);
+        float ndotv = saturate(dot(n, v));
+        float3 f = fresnelSchlick(ndotv, float3(0.02, 0.03, 0.04));
+        float4 rclip = mul(float4(input.world, 1.0), reflectViewProj);
+        float2 suv = float2(0.5, 0.5);
+        if (rclip.w > 0.001) {
+            suv = rclip.xy / rclip.w * float2(0.5, -0.5) + 0.5;
+        }
+        float2 distort = n.xz * 0.028;
+        float2 uv = suv + distort;
+        float valid = (rclip.w > 0.001 && uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) ? 1.0 : 0.0;
+        float3 skyRefl = float3(0.46, 0.68, 0.90);
+        float3 refl = reflectTex.SampleLevel(linearSamp, saturate(uv), 0).rgb;
+        refl = lerp(skyRefl, refl, valid);
+        float luma = dot(refl, float3(0.299, 0.587, 0.114));
+        float muddy = saturate((0.30 - luma) * 3.6);
+        refl = lerp(refl, skyRefl, muddy * 0.88);
+        float3 deep = float3(0.05, 0.16, 0.22);
+        float3 shallow = float3(0.10, 0.30, 0.36);
+        float3 water = lerp(deep, shallow, saturate(0.35 + n.y * 0.4));
+        float3 lit = lerp(water, refl, saturate(0.42 + f.x * 0.58));
+        float3 h = normalize(v + sunDir);
+        float spec = pow(saturate(dot(n, h)), 96.0) * (weather > 0.5 ? 0.25 : 1.0);
+        lit += float3(1.0, 0.94, 0.78) * spec * 0.85;
+        if (weather > 0.5 && weather < 1.5) {
+            float dist = length(input.world - camPos);
+            lit = lerp(lit, float3(0.58, 0.60, 0.62), saturate((dist - 6.0) / 26.0));
+        }
+        return float4(graded(lit), 0.86);
+    }
     if (sky > 2.5) {
         return float4(input.color, sunPad);
     }
@@ -316,10 +616,55 @@ float4 PSMain(VSOut input) : SV_Target {
         color += float3(1.0, 0.72, 0.32) * sun * 0.18 * sunScale;
         return float4(graded(color), 1.0);
     }
+    if (clipWater > 0.5 && input.world.y < waterY - 0.04) {
+        discard;
+    }
+    float3 n = normalize(cross(ddx(input.world), ddy(input.world)));
+    float3 v = normalize(camPos - input.world);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    float roughness, metallic, ao, wet;
+    sampleMask(input.world, input.color, n, roughness, metallic, ao, wet);
+    float3 albedo = input.color;
+    float luma = dot(albedo, float3(0.299, 0.587, 0.114));
+    float sat = max(albedo.r, max(albedo.g, albedo.b)) - min(albedo.r, min(albedo.g, albedo.b));
+    bool house = inBuilding(input.world, build0) || inBuilding(input.world, build1);
+    bool rock = !house && sat < 0.10 && albedo.g <= albedo.r + 0.01 && (
+        (luma > 0.38 && luma < 0.58) ||
+        (luma > 0.24 && luma < 0.34 && albedo.r < 0.34));
+    float dist = length(input.world - camPos);
+    float nearDetail = saturate(1.0 - (dist - 10.0) / 28.0);
+    float detail = fbm3(input.world * 2.15);
+    albedo *= 0.992 + detail * 0.016 * nearDetail;
+    bool foliage = !house && albedo.g > albedo.r + 0.06 && albedo.g > albedo.b;
+    if (rock) {
+        float ridge = ridged3(input.world * 3.6);
+        albedo *= 0.92 + ridge * 0.14 * nearDetail;
+        albedo = lerp(albedo, albedo * float3(0.96, 0.95, 0.93), ridge * nearDetail);
+        n = bumpNormal(n, input.world, ridge, 0.20 * nearDetail);
+        roughness = 0.66 + (1.0 - ridge) * 0.08;
+    } else if (house) {
+        float h = houseHeight(input.world, n, input.color);
+        albedo *= 0.95 + h * 0.06 * nearDetail;
+        n = bumpNormal(n, input.world, h, 0.16 * nearDetail);
+        roughness = lerp(0.76, 0.58, h);
+    } else {
+        n = bumpNormal(n, input.world, detail, 0.018 * nearDetail);
+    }
+    if (foliage) {
+        float3 canopy = normalize(n + float3(0.0, 0.55, 0.0));
+        n = normalize(lerp(n, canopy, 0.42));
+        roughness = 0.88;
+    } else {
+        float edge = saturate(length(fwidth(n)) * 1.8) * nearDetail;
+        n = normalize(lerp(n, normalize(n + v * 0.15), edge * 0.22));
+    }
+    albedo = lerp(albedo, albedo * float3(0.72, 0.78, 0.74), wet * 0.65);
+    roughness = lerp(roughness, roughness * 0.45, wet);
     float shade = traceShadow(input.world);
-    float3 lit = input.color * shade;
+    float3 lit = pbrLight(albedo, n, v, roughness, metallic, ao, shade);
     if (weather > 0.5 && weather < 1.5) {
-        float dist = length(input.world - camPos);
         float fog = saturate((dist - 6.0) / 26.0);
         lit = lerp(lit, float3(0.58, 0.60, 0.62), fog);
     } else if (weather > 1.5) {
@@ -348,10 +693,17 @@ struct FrameCB {
     DirectX::XMFLOAT3 camPos;
     float weather;
     float alpha;
-    float alphaPad[3];
+    float time;
+    float waterY;
+    float clipWater;
+    DirectX::XMFLOAT2 sunUV;
+    DirectX::XMFLOAT2 screenSize;
+    DirectX::XMFLOAT4X4 reflectViewProj;
 };
 
 static_assert(sizeof(FrameCB) % 16 == 0, "frame constant buffer alignment");
+
+FrameCB g_drawFrame{};
 
 bool keyDown(int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -977,7 +1329,7 @@ LRESULT GameWindow::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (m_updateChecking) {
             return 0;
         }
-        if (m_updateLocked) {
+        if (m_updateLocked && !m_updateBypass && !m_devUnlocked) {
             openUpdateLock();
             return 0;
         }
@@ -1338,7 +1690,10 @@ bool GameWindow::createRenderTarget() {
         return false;
     }
     hr = m_device->CreateDepthStencilView(m_depth.Get(), nullptr, &m_depthView);
-    return SUCCEEDED(hr);
+    if (FAILED(hr)) {
+        return false;
+    }
+    return createEffectTargets();
 }
 
 bool GameWindow::createShaders() {
@@ -1350,14 +1705,17 @@ bool GameWindow::createShaders() {
         kShaderSource, sizeof(kShaderSource) - 1, nullptr, nullptr, nullptr,
         "VSMain", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &vsBlob, &errors);
     if (FAILED(hr)) {
-        MessageBoxW(m_hwnd, L"Vertex shader failed to compile.", L"Game", MB_ICONERROR);
+        const char* text = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "Vertex shader failed to compile.";
+        MessageBoxA(m_hwnd, text, "Game", MB_ICONERROR);
         return false;
     }
+    errors.Reset();
     hr = D3DCompile(
         kShaderSource, sizeof(kShaderSource) - 1, nullptr, nullptr, nullptr,
         "PSMain", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &psBlob, &errors);
     if (FAILED(hr)) {
-        MessageBoxW(m_hwnd, L"Pixel shader failed to compile.", L"Game", MB_ICONERROR);
+        const char* text = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "Pixel shader failed to compile.";
+        MessageBoxA(m_hwnd, text, "Game", MB_ICONERROR);
         return false;
     }
 
@@ -1481,6 +1839,12 @@ bool GameWindow::createScene() {
         MessageBoxW(m_hwnd, L"Could not create the trees, rocks, and river.", L"Game", MB_ICONERROR);
         return false;
     }
+    D3D11_BUFFER_DESC waterDesc = sceneryDesc;
+    waterDesc.ByteWidth = sizeof(Vertex) * kWaterVertexCapacity;
+    if (FAILED(m_device->CreateBuffer(&waterDesc, nullptr, &m_waterVB))) {
+        MessageBoxW(m_hwnd, L"Could not create the river water.", L"Game", MB_ICONERROR);
+        return false;
+    }
     uploadScenery();
     placeAtTeamSpawn();
 
@@ -1548,7 +1912,7 @@ bool GameWindow::createScene() {
     D3D11_BUFFER_DESC rainDesc = playerDesc;
     rainDesc.ByteWidth = sizeof(Vertex) * kRainCount * 6;
     hr = FAILED(hr) ? hr : m_device->CreateBuffer(&rainDesc, nullptr, &m_rainVB);
-    if (FAILED(hr) || !m_skyVB || !m_floorVB || !m_floorIB || !m_axisVB || !m_hudVB || !m_blockVB || !m_outlineVB || !m_weaponVB || !m_sceneryVB || !m_leafVB || !m_gasVB || !m_rainVB) {
+    if (FAILED(hr) || !m_skyVB || !m_floorVB || !m_floorIB || !m_axisVB || !m_hudVB || !m_blockVB || !m_outlineVB || !m_weaponVB || !m_sceneryVB || !m_leafVB || !m_waterVB || !m_gasVB || !m_rainVB) {
         MessageBoxW(m_hwnd, L"Could not create the scene geometry.", L"Game", MB_ICONERROR);
         return false;
     }
@@ -1611,16 +1975,112 @@ bool GameWindow::createShadowResources() {
     if (FAILED(m_device->CreateSamplerState(&samp, &m_shadowSamp))) {
         return false;
     }
+    D3D11_SAMPLER_DESC linear{};
+    linear.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    linear.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    linear.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    linear.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    linear.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(m_device->CreateSamplerState(&linear, &m_linearSamp))) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC maskDesc{};
+    maskDesc.Width = kTerrainVerts;
+    maskDesc.Height = kTerrainVerts;
+    maskDesc.MipLevels = 1;
+    maskDesc.ArraySize = 1;
+    maskDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    maskDesc.SampleDesc.Count = 1;
+    maskDesc.Usage = D3D11_USAGE_DYNAMIC;
+    maskDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    maskDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(m_device->CreateTexture2D(&maskDesc, nullptr, &m_pbrMaskTex)) ||
+        FAILED(m_device->CreateShaderResourceView(m_pbrMaskTex.Get(), nullptr, &m_pbrMaskSRV))) {
+        return false;
+    }
     uploadShadows();
+    uploadPbrMask();
     return true;
+}
+
+bool GameWindow::createEffectTargets() {
+    releaseEffectTargets();
+    if (!m_device || m_clientW <= 0 || m_clientH <= 0) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC sceneDesc{};
+    sceneDesc.Width = static_cast<UINT>(m_clientW);
+    sceneDesc.Height = static_cast<UINT>(m_clientH);
+    sceneDesc.MipLevels = 1;
+    sceneDesc.ArraySize = 1;
+    sceneDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sceneDesc.SampleDesc.Count = 1;
+    sceneDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(m_device->CreateTexture2D(&sceneDesc, nullptr, &m_sceneTex)) ||
+        FAILED(m_device->CreateRenderTargetView(m_sceneTex.Get(), nullptr, &m_sceneRTV)) ||
+        FAILED(m_device->CreateShaderResourceView(m_sceneTex.Get(), nullptr, &m_sceneSRV))) {
+        return false;
+    }
+    const UINT reflectW = static_cast<UINT>(m_clientW > 0 ? m_clientW : 1);
+    const UINT reflectH = static_cast<UINT>(m_clientH > 0 ? m_clientH : 1);
+    D3D11_TEXTURE2D_DESC reflectDesc = sceneDesc;
+    reflectDesc.Width = reflectW;
+    reflectDesc.Height = reflectH;
+    if (FAILED(m_device->CreateTexture2D(&reflectDesc, nullptr, &m_reflectTex)) ||
+        FAILED(m_device->CreateRenderTargetView(m_reflectTex.Get(), nullptr, &m_reflectRTV)) ||
+        FAILED(m_device->CreateShaderResourceView(m_reflectTex.Get(), nullptr, &m_reflectSRV))) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC depthDesc{};
+    depthDesc.Width = reflectW;
+    depthDesc.Height = reflectH;
+    depthDesc.MipLevels = 1;
+    depthDesc.ArraySize = 1;
+    depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    depthDesc.SampleDesc.Count = 1;
+    depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    if (FAILED(m_device->CreateTexture2D(&depthDesc, nullptr, &m_reflectDepth)) ||
+        FAILED(m_device->CreateDepthStencilView(m_reflectDepth.Get(), nullptr, &m_reflectDSV))) {
+        return false;
+    }
+    return true;
+}
+
+void GameWindow::releaseEffectTargets() {
+    m_sceneSRV.Reset();
+    m_sceneRTV.Reset();
+    m_sceneTex.Reset();
+    m_reflectSRV.Reset();
+    m_reflectRTV.Reset();
+    m_reflectTex.Reset();
+    m_reflectDSV.Reset();
+    m_reflectDepth.Reset();
+}
+
+void GameWindow::uploadPbrMask() {
+    if (!m_context || !m_pbrMaskTex) {
+        return;
+    }
+    unsigned char mask[kTerrainVerts * kTerrainVerts * 4];
+    terrainFillPbrMask(mask);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(m_context->Map(m_pbrMaskTex.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        for (int z = 0; z < kTerrainVerts; ++z) {
+            std::memcpy(
+                static_cast<unsigned char*>(mapped.pData) + mapped.RowPitch * z,
+                mask + z * kTerrainVerts * 4,
+                static_cast<size_t>(kTerrainVerts * 4));
+        }
+        m_context->Unmap(m_pbrMaskTex.Get(), 0);
+    }
 }
 
 void GameWindow::uploadShadows() {
     if (!m_context || !m_heightTex) {
         return;
     }
-    ID3D11ShaderResourceView* none[4] = {};
-    m_context->PSSetShaderResources(0, 4, none);
+    ID3D11ShaderResourceView* none[7] = {};
+    m_context->PSSetShaderResources(0, 7, none);
     float heights[kTerrainVerts * kTerrainVerts];
     terrainFillHeights(heights);
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1659,6 +2119,7 @@ void GameWindow::uploadShadows() {
         }
         m_context->Unmap(m_shadowBoxVB.Get(), 0);
     }
+    uploadPbrMask();
 }
 
 void GameWindow::releaseGpu() {
@@ -1692,8 +2153,13 @@ void GameWindow::releaseGpu() {
     m_outlineVB.Reset();
     m_sceneryVB.Reset();
     m_leafVB.Reset();
+    m_waterVB.Reset();
     m_gasVB.Reset();
     m_rainVB.Reset();
+    releaseEffectTargets();
+    m_pbrMaskSRV.Reset();
+    m_pbrMaskTex.Reset();
+    m_linearSamp.Reset();
     m_heightSRV.Reset();
     m_heightTex.Reset();
     m_buildSRV[0].Reset();
@@ -2257,6 +2723,16 @@ void GameWindow::uploadScenery() {
                 std::memcpy(mapped.pData, sceneryVerts.data(), sizeof(Vertex) * m_leafCount);
             }
             m_context->Unmap(m_leafVB.Get(), 0);
+        }
+    }
+    if (m_waterVB) {
+        std::vector<Vertex> waterVerts(kWaterVertexCapacity);
+        sceneryBuildWaterMesh(waterVerts.data(), kWaterVertexCapacity, m_waterCount);
+        if (SUCCEEDED(m_context->Map(m_waterVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            if (m_waterCount > 0) {
+                std::memcpy(mapped.pData, waterVerts.data(), sizeof(Vertex) * m_waterCount);
+            }
+            m_context->Unmap(m_waterVB.Get(), 0);
         }
     }
     uploadShadows();
@@ -6704,6 +7180,159 @@ void GameWindow::writeHud() {
     }
 }
 
+void GameWindow::drawWorldPass(bool includeWater, bool includeTerrain) {
+    const UINT stride = sizeof(Vertex);
+    const UINT offset = 0;
+    FrameCB frame = g_drawFrame;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    auto uploadSky = [&](float sky, float alpha, float sunPad) {
+        if (FAILED(m_context->Map(m_frameCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            return;
+        }
+        frame.sky = sky;
+        frame.alpha = alpha;
+        frame.sunPad = sunPad;
+        g_drawFrame = frame;
+        std::memcpy(mapped.pData, &frame, sizeof(frame));
+        m_context->Unmap(m_frameCB.Get(), 0);
+    };
+
+    uploadSky(1.0f, 1.0f, 0.0f);
+    m_context->OMSetDepthStencilState(m_depthOff.Get(), 0);
+    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    m_context->IASetVertexBuffers(0, 1, m_skyVB.GetAddressOf(), &stride, &offset);
+    m_context->Draw(m_skyCount, 0);
+
+    uploadSky(0.0f, 1.0f, 0.0f);
+    m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+    if (includeTerrain) {
+        m_context->IASetVertexBuffers(0, 1, m_floorVB.GetAddressOf(), &stride, &offset);
+        m_context->IASetIndexBuffer(m_floorIB.Get(), DXGI_FORMAT_R32_UINT, 0);
+        m_context->DrawIndexed(m_floorIndexCount, 0, 0);
+    }
+
+    if (m_sceneryCount > 0) {
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, m_sceneryVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_sceneryCount, 0);
+    }
+    if (m_leafCount > 0 && m_leafVB) {
+        uploadSky(0.0f, 0.42f, 0.0f);
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->OMSetBlendState(m_blend.Get(), blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthRead.Get(), 0);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, m_leafVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_leafCount, 0);
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+        uploadSky(0.0f, 1.0f, 0.0f);
+    }
+    if (includeWater && m_waterCount > 0 && m_waterVB) {
+        uploadSky(4.0f, 0.86f, 0.0f);
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->OMSetBlendState(m_blend.Get(), blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthRead.Get(), 0);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, m_waterVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_waterCount, 0);
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
+        uploadSky(0.0f, 1.0f, 0.0f);
+    }
+}
+
+void GameWindow::renderPlanarReflection() {
+    if (!m_reflectRTV || !m_reflectDSV || !m_sceneRTV) {
+        return;
+    }
+    float eyeX = 0.0f, eyeY = 0.0f, eyeZ = 0.0f, fwdX = 0.0f, fwdY = 0.0f, fwdZ = 0.0f, rightX = 0.0f, rightZ = 0.0f, fov = kFovY;
+    viewPose(eyeX, eyeY, eyeZ, fwdX, fwdY, fwdZ, rightX, rightZ, fov);
+    float waterY = 0.0f;
+    for (int i = 0; i < 9; ++i) {
+        waterY += sceneryWaterHeight(-32.0f + static_cast<float>(i) * 8.0f);
+    }
+    waterY /= 9.0f;
+    const DirectX::XMVECTOR eye = DirectX::XMVectorSet(eyeX, waterY * 2.0f - eyeY, eyeZ, 1.0f);
+    const DirectX::XMVECTOR forward = DirectX::XMVector3Normalize(DirectX::XMVectorSet(fwdX, -fwdY, fwdZ, 0.0f));
+    const DirectX::XMVECTOR right = DirectX::XMVectorSet(rightX, 0.0f, rightZ, 0.0f);
+    const DirectX::XMVECTOR up = DirectX::XMVector3Cross(forward, right);
+    const DirectX::XMVECTOR target = DirectX::XMVectorAdd(eye, forward);
+    const float aspect = m_clientH > 0 ? static_cast<float>(m_clientW) / static_cast<float>(m_clientH) : 1.0f;
+    const DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH(eye, target, up);
+    const DirectX::XMMATRIX projection = DirectX::XMMatrixPerspectiveFovLH(fov, aspect, 0.05f, 2000.0f);
+    const DirectX::XMMATRIX viewProj = DirectX::XMMatrixMultiply(view, projection);
+
+    FrameCB frame = g_drawFrame;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    DirectX::XMStoreFloat4x4(&frame.viewProj, viewProj);
+    DirectX::XMStoreFloat4x4(&frame.reflectViewProj, viewProj);
+    DirectX::XMStoreFloat3(&frame.camPos, eye);
+    DirectX::XMStoreFloat3(&frame.camForward, forward);
+    DirectX::XMStoreFloat3(&frame.camRight, right);
+    DirectX::XMStoreFloat3(&frame.camUp, up);
+    frame.clipWater = 1.0f;
+    frame.waterY = waterY;
+    frame.sky = 0.0f;
+    g_drawFrame = frame;
+    if (SUCCEEDED(m_context->Map(m_frameCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, &frame, sizeof(frame));
+        m_context->Unmap(m_frameCB.Get(), 0);
+    }
+
+    ID3D11ShaderResourceView* none[7] = {};
+    m_context->PSSetShaderResources(0, 7, none);
+    float clear[4] = {0.45f, 0.68f, 0.92f, 1.0f};
+    m_context->ClearRenderTargetView(m_reflectRTV.Get(), clear);
+    m_context->ClearDepthStencilView(m_reflectDSV.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+    m_context->OMSetRenderTargets(1, m_reflectRTV.GetAddressOf(), m_reflectDSV.Get());
+    D3D11_VIEWPORT viewport{};
+    viewport.Width = static_cast<float>(m_clientW > 0 ? m_clientW : 1);
+    viewport.Height = static_cast<float>(m_clientH > 0 ? m_clientH : 1);
+    viewport.MaxDepth = 1.0f;
+    m_context->RSSetViewports(1, &viewport);
+    ID3D11ShaderResourceView* views[7] = {
+        m_heightSRV.Get(), m_buildSRV[0].Get(), m_buildSRV[1].Get(), m_shadowBoxSRV.Get(),
+        m_pbrMaskSRV.Get(), nullptr, nullptr};
+    m_context->PSSetShaderResources(0, 7, views);
+    drawWorldPass(false, false);
+}
+
+void GameWindow::renderGodRays() {
+    if (!m_sceneSRV || !m_target) {
+        return;
+    }
+    ID3D11ShaderResourceView* none[7] = {};
+    m_context->OMSetRenderTargets(0, nullptr, nullptr);
+    m_context->PSSetShaderResources(0, 7, none);
+    m_context->OMSetRenderTargets(1, m_target.GetAddressOf(), nullptr);
+    D3D11_VIEWPORT viewport{};
+    viewport.Width = static_cast<float>(m_clientW);
+    viewport.Height = static_cast<float>(m_clientH);
+    viewport.MaxDepth = 1.0f;
+    m_context->RSSetViewports(1, &viewport);
+    ID3D11ShaderResourceView* views[7] = {
+        m_heightSRV.Get(), m_buildSRV[0].Get(), m_buildSRV[1].Get(), m_shadowBoxSRV.Get(),
+        m_pbrMaskSRV.Get(), m_reflectSRV.Get(), m_sceneSRV.Get()};
+    m_context->PSSetShaderResources(0, 7, views);
+    FrameCB frame = g_drawFrame;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    frame.sky = 5.0f;
+    frame.clipWater = 0.0f;
+    g_drawFrame = frame;
+    if (SUCCEEDED(m_context->Map(m_frameCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, &frame, sizeof(frame));
+        m_context->Unmap(m_frameCB.Get(), 0);
+    }
+    const UINT stride = sizeof(Vertex);
+    const UINT offset = 0;
+    m_context->OMSetDepthStencilState(m_depthOff.Get(), 0);
+    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    m_context->IASetVertexBuffers(0, 1, m_skyVB.GetAddressOf(), &stride, &offset);
+    m_context->Draw(m_skyCount, 0);
+    m_context->OMSetRenderTargets(1, m_target.GetAddressOf(), m_depthView.Get());
+}
+
 void GameWindow::render() {
     if (!m_context || !m_target || !m_depthView) {
         return;
@@ -6836,6 +7465,26 @@ void GameWindow::render() {
     frame.camPos = {eyeXf, eyeYf, eyeZf};
     frame.weather = static_cast<float>(m_weather);
     frame.alpha = 1.0f;
+    frame.time = m_animTime;
+    float waterY = 0.0f;
+    for (int i = 0; i < 9; ++i) {
+        waterY += sceneryWaterHeight(-32.0f + static_cast<float>(i) * 8.0f);
+    }
+    waterY /= 9.0f;
+    frame.waterY = waterY;
+    frame.clipWater = 0.0f;
+    frame.screenSize = {static_cast<float>(m_clientW), static_cast<float>(m_clientH)};
+    DirectX::XMStoreFloat4x4(&frame.reflectViewProj, viewProj);
+    {
+        const DirectX::XMVECTOR sunWorld = DirectX::XMVectorAdd(eye, DirectX::XMVectorScale(DirectX::XMVectorSet(kSunDirX, kSunDirY, kSunDirZ, 0.0f), 280.0f));
+        const DirectX::XMVECTOR sunClip = DirectX::XMVector3TransformCoord(sunWorld, viewProj);
+        DirectX::XMFLOAT3 sunNdc{};
+        DirectX::XMStoreFloat3(&sunNdc, sunClip);
+        frame.sunUV = {sunNdc.x * 0.5f + 0.5f, -sunNdc.y * 0.5f + 0.5f};
+        if (sunNdc.z < 0.0f || sunNdc.z > 1.0f) {
+            frame.sunUV = {-1.0f, -1.0f};
+        }
+    }
     if (m_screen == GameScreen::Playing && m_countdown > 0.0f) {
         float t = 1.0f - m_countdown / kCountdownSeconds;
         if (t < 0.0f) {
@@ -6849,6 +7498,7 @@ void GameWindow::render() {
 
     auto upload = [&](float sky) {
         frame.sky = sky;
+        g_drawFrame = frame;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(m_context->Map(m_frameCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             return;
@@ -6867,7 +7517,10 @@ void GameWindow::render() {
         clear[1] = 0.40f;
         clear[2] = 0.42f;
     }
-    m_context->ClearRenderTargetView(m_target.Get(), clear);
+    ID3D11ShaderResourceView* noneViews[7] = {};
+    m_context->PSSetShaderResources(0, 7, noneViews);
+    m_context->OMSetRenderTargets(1, m_target.GetAddressOf(), m_depthView.Get());
+    m_context->ClearRenderTargetView(m_sceneRTV ? m_sceneRTV.Get() : m_target.Get(), clear);
     m_context->ClearDepthStencilView(m_depthView.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
 
     D3D11_VIEWPORT viewport{};
@@ -6876,17 +7529,30 @@ void GameWindow::render() {
     viewport.MaxDepth = 1.0f;
     m_context->RSSetViewports(1, &viewport);
     m_context->RSSetState(m_rasterizer.Get());
-    m_context->OMSetRenderTargets(1, m_target.GetAddressOf(), m_depthView.Get());
     m_context->IASetInputLayout(m_layout.Get());
     m_context->VSSetShader(m_vertexShader.Get(), nullptr, 0);
     m_context->PSSetShader(m_pixelShader.Get(), nullptr, 0);
     ID3D11Buffer* constants = m_frameCB.Get();
     m_context->VSSetConstantBuffers(0, 1, &constants);
     m_context->PSSetConstantBuffers(0, 1, &constants);
-    ID3D11ShaderResourceView* shadowViews[4] = {m_heightSRV.Get(), m_buildSRV[0].Get(), m_buildSRV[1].Get(), m_shadowBoxSRV.Get()};
-    m_context->PSSetShaderResources(0, 4, shadowViews);
-    ID3D11SamplerState* shadowSamp = m_shadowSamp.Get();
-    m_context->PSSetSamplers(0, 1, &shadowSamp);
+    ID3D11SamplerState* samplers[2] = {m_shadowSamp.Get(), m_linearSamp.Get()};
+    m_context->PSSetSamplers(0, 2, samplers);
+    upload(0.0f);
+    renderPlanarReflection();
+    frame.reflectViewProj = g_drawFrame.reflectViewProj;
+    frame.waterY = g_drawFrame.waterY;
+    m_context->RSSetViewports(1, &viewport);
+    m_context->OMSetRenderTargets(1, m_sceneRTV ? m_sceneRTV.GetAddressOf() : m_target.GetAddressOf(), m_depthView.Get());
+    ID3D11ShaderResourceView* shadowViews[7] = {
+        m_heightSRV.Get(), m_buildSRV[0].Get(), m_buildSRV[1].Get(), m_shadowBoxSRV.Get(),
+        m_pbrMaskSRV.Get(), m_reflectSRV.Get(), nullptr};
+    m_context->PSSetShaderResources(0, 7, shadowViews);
+    frame.clipWater = 0.0f;
+    DirectX::XMStoreFloat4x4(&frame.viewProj, viewProj);
+    frame.camPos = {eyeXf, eyeYf, eyeZf};
+    DirectX::XMStoreFloat3(&frame.camForward, forward);
+    DirectX::XMStoreFloat3(&frame.camRight, right);
+    DirectX::XMStoreFloat3(&frame.camUp, up);
 
     const UINT stride = sizeof(Vertex);
     const UINT offset = 0;
@@ -6920,6 +7586,18 @@ void GameWindow::render() {
         m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
         m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
         frame.alpha = 1.0f;
+        upload(0.0f);
+    }
+    if (m_waterCount > 0 && m_waterVB) {
+        upload(4.0f);
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->OMSetBlendState(m_blend.Get(), blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthRead.Get(), 0);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, m_waterVB.GetAddressOf(), &stride, &offset);
+        m_context->Draw(m_waterCount, 0);
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
         upload(0.0f);
     }
 
@@ -7032,6 +7710,17 @@ void GameWindow::render() {
         m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
         m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
         upload(0.0f);
+    }
+
+    if (m_sceneRTV) {
+        renderGodRays();
+        m_context->IASetInputLayout(m_layout.Get());
+        m_context->VSSetShader(m_vertexShader.Get(), nullptr, 0);
+        m_context->PSSetShader(m_pixelShader.Get(), nullptr, 0);
+        m_context->VSSetConstantBuffers(0, 1, &constants);
+        m_context->PSSetConstantBuffers(0, 1, &constants);
+        m_context->PSSetSamplers(0, 2, samplers);
+        frame.clipWater = 0.0f;
     }
 
     if (m_screen == GameScreen::Playing) {
@@ -10318,6 +11007,11 @@ LRESULT GameWindow::handleDevPass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             GetWindowTextW(GetDlgItem(hwnd, 7001), text, 32);
             if (hashDevPass(text) == kDevPassHash) {
                 m_devUnlocked = true;
+                m_updateBypass = true;
+                m_updateLocked = false;
+                if (m_updateHwnd) {
+                    ShowWindow(m_updateHwnd, SW_HIDE);
+                }
                 SetWindowTextW(GetDlgItem(hwnd, 7001), L"");
                 ShowWindow(hwnd, SW_HIDE);
                 syncDevMenu();
@@ -10419,7 +11113,7 @@ void GameWindow::releaseUiText() {
 }
 
 void GameWindow::enterMatch() {
-    if (m_updateChecking || m_updateLocked) {
+    if ((m_updateChecking || m_updateLocked) && !m_updateBypass && !m_devUnlocked) {
         if (m_updateLocked && !m_updateChecking) {
             openUpdateLock();
         }
@@ -10458,7 +11152,7 @@ void GameWindow::updateFrontEnd(float dt) {
     m_menuTime += dt;
     const bool focused = GetForegroundWindow() == m_hwnd;
     const bool esc = focused && keyDown(VK_ESCAPE);
-    if (m_updateChecking || m_updateLocked) {
+    if ((m_updateChecking || m_updateLocked) && !m_updateBypass && !m_devUnlocked) {
         m_escHeld = esc;
         const bool zero = keyDown('0');
         if (zero && !m_zeroHeld) {
@@ -10499,7 +11193,7 @@ void GameWindow::updateFrontEnd(float dt) {
     m_escHeld = esc;
     const bool zero = focused && keyDown('0');
     if (zero && !m_zeroHeld) {
-        if (m_updateLocked) {
+        if (m_updateLocked && !m_updateBypass && !m_devUnlocked) {
             openUpdateLock();
         } else if (!m_devUnlocked) {
             m_devPending = kDevMenuCommand;
@@ -10521,7 +11215,7 @@ void GameWindow::clickFrontEnd(int x, int y) {
     if (m_updateChecking) {
         return;
     }
-    if (m_updateLocked) {
+    if (m_updateLocked && !m_updateBypass && !m_devUnlocked) {
         openUpdateLock();
         return;
     }
@@ -10679,7 +11373,7 @@ void GameWindow::drawUiText() {
         fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.72f);
         label(L"Checking GitHub", 0.0f, height * 0.28f, width, 70.0f, m_titleFormat.Get(), 0.98f, 0.86f, 0.28f);
         label(m_updateStatus, width * 0.5f - 420.0f, height * 0.40f, 840.0f, 70.0f, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
-    } else if (m_updateLocked) {
+    } else if (m_updateLocked && !m_updateBypass && !m_devUnlocked) {
         fill(0.0f, 0.0f, width, height, 0.02f, 0.03f, 0.04f, 0.72f);
         label(L"Update required", 0.0f, height * 0.28f, width, 70.0f, m_titleFormat.Get(), 0.98f, 0.86f, 0.28f);
         label(m_updateStatus, width * 0.5f - 420.0f, height * 0.40f, 840.0f, 70.0f, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
@@ -10916,6 +11610,14 @@ LRESULT GameWindow::handleDevMenu(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void GameWindow::checkRepoFiles() {
+    if (m_updateBypass || m_devUnlocked) {
+        m_updateChecking = false;
+        m_updateLocked = false;
+        if (m_updateHwnd) {
+            ShowWindow(m_updateHwnd, SW_HIDE);
+        }
+        return;
+    }
     m_updateChecking = true;
     m_updateLocked = true;
     g_repoFiles.clear();
@@ -10969,6 +11671,14 @@ void GameWindow::checkRepoFiles() {
         g_repoExtra.push_back(path);
     }
     m_updateChecking = false;
+    if (m_updateBypass) {
+        m_updateLocked = false;
+        if (m_updateHwnd) {
+            ShowWindow(m_updateHwnd, SW_HIDE);
+        }
+        refreshDevQuitButton();
+        return;
+    }
     if (!g_repoMismatch.empty() || !g_repoExtra.empty()) {
         m_updateLocked = true;
         swprintf_s(
@@ -10987,7 +11697,7 @@ void GameWindow::checkRepoFiles() {
 }
 
 void GameWindow::checkLocalSizeLog() {
-    if (m_updateChecking) {
+    if (m_updateChecking || m_updateBypass || m_devUnlocked) {
         return;
     }
     wchar_t root[MAX_PATH] = {};
@@ -11034,7 +11744,7 @@ void GameWindow::checkLocalSizeLog() {
 }
 
 void GameWindow::openUpdateLock() {
-    if (!m_updateLocked) {
+    if (!m_updateLocked || m_updateBypass || m_devUnlocked) {
         return;
     }
     if (m_updateHwnd) {
@@ -11235,6 +11945,7 @@ LRESULT GameWindow::handleUpdateLock(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             GetWindowTextW(GetDlgItem(hwnd, 7204), text, 32);
             if (hashDevPass(text) == kDevPassHash) {
                 m_devUnlocked = true;
+                m_updateBypass = true;
                 m_updateLocked = false;
                 SetWindowTextW(GetDlgItem(hwnd, 7204), L"");
                 ShowWindow(hwnd, SW_HIDE);
@@ -11250,7 +11961,7 @@ LRESULT GameWindow::handleUpdateLock(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     case WM_DESTROY:
         m_updateHwnd = nullptr;
-        if (m_updateLocked) {
+        if (m_updateLocked && !m_updateBypass && !m_devUnlocked) {
             openUpdateLock();
         }
         syncMenuCursor();
