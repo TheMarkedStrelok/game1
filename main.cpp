@@ -197,12 +197,9 @@ VSOut VSMain(VSIn input) {
         o.pos = float4(input.pos.xy, 0.0, 1.0);
         o.color = input.color;
     } else if (sky > 3.5) {
-        float3 disp;
-        float3 nrm;
-        gerstner(input.pos.xz, time, disp, nrm);
-        o.world = input.pos + disp;
+        o.world = input.pos;
         o.pos = mul(float4(o.world, 1.0), viewProj);
-        o.color = nrm;
+        o.color = float3(0.0, 1.0, 0.0);
     } else if (sky > 2.5) {
         o.pos = mul(float4(input.pos, 1.0), viewProj);
         o.color = input.color;
@@ -276,7 +273,7 @@ bool hitBuilding(float3 origin, float3 dir, float4 frame, Texture3D occ) {
         return false;
     }
     float t = max(tNear, 0.02);
-    [loop] for (int i = 0; i < 16; ++i) {
+    [loop] for (int i = 0; i < 8; ++i) {
         if (t > tFar) {
             break;
         }
@@ -285,28 +282,38 @@ bool hitBuilding(float3 origin, float3 dir, float4 frame, Texture3D occ) {
         if (occ.SampleLevel(shadowSamp, float3(uvw.x, uvw.z, uvw.y), 0).r > 0.5) {
             return true;
         }
-        t += 0.38;
+        t += 0.72;
     }
     return false;
 }
 
+bool onTerrainGround(float3 world) {
+    if (world.x < -40.0 || world.x > 40.0 || world.z < -40.0 || world.z > 40.0) {
+        return false;
+    }
+    float ground = sampleTerrain(world.x, world.z);
+    return abs(world.y - ground) < 0.55;
+}
+
 float traceShadow(float3 world) {
-    float dist = length(world - camPos);
-    int steps = dist > 34.0 ? 10 : (dist > 16.0 ? 16 : 22);
+    bool ground = onTerrainGround(world);
+    int steps = 8;
     float stride = 10.0 / max((float)steps, 1.0);
-    float3 origin = world + sunDir * 0.10;
-    [loop] for (int s = 1; s <= 22; ++s) {
-        if (s > steps) {
-            break;
-        }
-        float3 p = origin + sunDir * (stride * s);
-        if (p.x > -40.0 && p.x < 40.0 && p.z > -40.0 && p.z < 40.0) {
-            if (p.y + 0.04 < sampleTerrain(p.x, p.z)) {
-                return 0.38;
+    float3 origin = world + sunDir * 0.35;
+    if (!ground) {
+        [loop] for (int s = 1; s <= 8; ++s) {
+            if (s > steps) {
+                break;
             }
-        }
-        if (p.y > 18.0) {
-            break;
+            float3 p = origin + sunDir * (stride * s);
+            if (p.x > -40.0 && p.x < 40.0 && p.z > -40.0 && p.z < 40.0) {
+                if (s > 1 && p.y + 0.32 < sampleTerrain(p.x, p.z)) {
+                    return 0.38;
+                }
+            }
+            if (p.y > 18.0) {
+                break;
+            }
         }
     }
     int count = (int)boxCount;
@@ -324,7 +331,7 @@ float traceShadow(float3 world) {
             return 0.38;
         }
     }
-    if (dist < 46.0 && (hitBuilding(origin, sunDir, build0, buildTex0) || hitBuilding(origin, sunDir, build1, buildTex1))) {
+    if (hitBuilding(origin, sunDir, build0, buildTex0) || hitBuilding(origin, sunDir, build1, buildTex1)) {
         return 0.38;
     }
     return 1.0;
@@ -539,9 +546,9 @@ float4 PSMain(VSOut input) : SV_Target {
         float2 delta = sunUV - uv;
         float decay = 1.0;
         float3 rays = 0;
-        float2 stepUV = delta / 24.0;
+        float2 stepUV = delta / 12.0;
         float2 sampleUV = uv;
-        [loop] for (int i = 0; i < 24; ++i) {
+        [loop] for (int i = 0; i < 12; ++i) {
             sampleUV += stepUV;
             float3 tap = sceneTex.SampleLevel(linearSamp, saturate(sampleUV), 0).rgb;
             float lum = dot(tap, float3(0.30, 0.50, 0.20));
@@ -560,30 +567,22 @@ float4 PSMain(VSOut input) : SV_Target {
         float3 v = normalize(camPos - input.world);
         float ndotv = saturate(dot(n, v));
         float3 f = fresnelSchlick(ndotv, float3(0.02, 0.03, 0.04));
-        float4 rclip = mul(float4(input.world, 1.0), reflectViewProj);
-        float2 suv = float2(0.5, 0.5);
-        if (rclip.w > 0.001) {
-            suv = rclip.xy / rclip.w * float2(0.5, -0.5) + 0.5;
-        }
-        float2 distort = n.xz * 0.028;
-        float2 uv = suv + distort;
-        float valid = (rclip.w > 0.001 && uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) ? 1.0 : 0.0;
         float3 skyRefl = float3(0.46, 0.68, 0.90);
-        float3 refl = reflectTex.SampleLevel(linearSamp, saturate(uv), 0).rgb;
-        refl = lerp(skyRefl, refl, valid);
-        float luma = dot(refl, float3(0.299, 0.587, 0.114));
-        float muddy = saturate((0.30 - luma) * 3.6);
-        refl = lerp(refl, skyRefl, muddy * 0.88);
+        if (weather > 0.5 && weather < 1.5) {
+            skyRefl = float3(0.62, 0.64, 0.66);
+        } else if (weather > 1.5) {
+            skyRefl = float3(0.42, 0.44, 0.46);
+        }
         float3 deep = float3(0.05, 0.16, 0.22);
         float3 shallow = float3(0.10, 0.30, 0.36);
         float3 water = lerp(deep, shallow, saturate(0.35 + n.y * 0.4));
-        float3 lit = lerp(water, refl, saturate(0.42 + f.x * 0.58));
+        float3 lit = lerp(water, skyRefl, saturate(0.28 + f.x * 0.42));
         float3 h = normalize(v + sunDir);
         float spec = pow(saturate(dot(n, h)), 96.0) * (weather > 0.5 ? 0.25 : 1.0);
-        lit += float3(1.0, 0.94, 0.78) * spec * 0.85;
+        lit += float3(1.0, 0.94, 0.78) * spec * 0.55;
         if (weather > 0.5 && weather < 1.5) {
             float dist = length(input.world - camPos);
-            lit = lerp(lit, float3(0.58, 0.60, 0.62), saturate((dist - 6.0) / 26.0));
+            lit = lerp(lit, float3(0.58, 0.60, 0.62), saturate((dist - 36.0) / 20.0));
         }
         return float4(graded(lit), 0.86);
     }
@@ -633,12 +632,14 @@ float4 PSMain(VSOut input) : SV_Target {
         n = -n;
     }
     float3 albedo = input.color;
+    if (cheapPad.x > 0.5 && albedo.g > albedo.r && albedo.g > albedo.b) {
+        float grassLuma = dot(albedo, float3(0.299, 0.587, 0.114));
+        albedo = lerp(float3(grassLuma, grassLuma, grassLuma), albedo, 0.38);
+    }
     if (cheapShade > 0.5) {
         float shade = saturate(0.40 + 0.60 * saturate(n.y));
         return float4(graded(albedo * (0.52 + 0.48 * shade)), alpha);
     }
-    float roughness, metallic, ao, wet;
-    sampleMask(input.world, input.color, n, roughness, metallic, ao, wet);
     float luma = dot(albedo, float3(0.299, 0.587, 0.114));
     float sat = max(albedo.r, max(albedo.g, albedo.b)) - min(albedo.r, min(albedo.g, albedo.b));
     bool house = inBuilding(input.world, build0) || inBuilding(input.world, build1);
@@ -646,13 +647,16 @@ float4 PSMain(VSOut input) : SV_Target {
         (luma > 0.38 && luma < 0.58) ||
         (luma > 0.24 && luma < 0.34 && albedo.r < 0.34));
     float dist = length(input.world - camPos);
-    float nearDetail = saturate(1.0 - (dist - 10.0) / 28.0);
+    bool onGround = onTerrainGround(input.world);
+    bool foliage = !house && !onGround && albedo.g > albedo.r + 0.06 && albedo.g > albedo.b;
+    float roughness, metallic, ao, wet;
+    sampleMask(input.world, input.color, n, roughness, metallic, ao, wet);
+    float nearDetail = onGround ? 0.35 : saturate(1.0 - (dist - 8.0) / 18.0);
     float detail = 0.5;
-    if (nearDetail > 0.02) {
+    if (nearDetail > 0.04 && !foliage) {
         detail = fbm3(input.world * 2.15);
         albedo *= 0.992 + detail * 0.016 * nearDetail;
     }
-    bool foliage = !house && albedo.g > albedo.r + 0.06 && albedo.g > albedo.b;
     if (rock && nearDetail > 0.02) {
         float ridge = ridged3(input.world * 3.6);
         albedo *= 0.92 + ridge * 0.14 * nearDetail;
@@ -671,7 +675,7 @@ float4 PSMain(VSOut input) : SV_Target {
         float3 canopy = normalize(n + float3(0.0, 0.55, 0.0));
         n = normalize(lerp(n, canopy, 0.42));
         roughness = 0.88;
-    } else {
+    } else if (!onGround) {
         float edge = saturate(length(fwidth(n)) * 1.8) * nearDetail;
         n = normalize(lerp(n, normalize(n + v * 0.15), edge * 0.22));
     }
@@ -680,7 +684,7 @@ float4 PSMain(VSOut input) : SV_Target {
     float shade = traceShadow(input.world);
     float3 lit = pbrLight(albedo, n, v, roughness, metallic, ao, shade);
     if (weather > 0.5 && weather < 1.5) {
-        float fog = saturate((dist - 6.0) / 26.0);
+        float fog = saturate((dist - 36.0) / 20.0);
         lit = lerp(lit, float3(0.58, 0.60, 0.62), fog);
     } else if (weather > 1.5) {
         lit *= 0.78;
@@ -2258,6 +2262,12 @@ void GameWindow::updatePlayer(float dt) {
             m_legSlow = 0.0f;
         }
     }
+    if (m_zombieSlow > 0.0f) {
+        m_zombieSlow -= dt;
+        if (m_zombieSlow < 0.0f) {
+            m_zombieSlow = 0.0f;
+        }
+    }
     if (m_hitMarker > 0.0f) {
         m_hitMarker -= dt;
         if (m_hitMarker < 0.0f) {
@@ -2338,6 +2348,9 @@ void GameWindow::updatePlayer(float dt) {
         if (m_legSlow > 0.0f) {
             speed *= 0.42f;
         }
+        if (m_zombieSlow > 0.0f) {
+            speed *= kZombieSlowScale;
+        }
         float moveX = flatX * forwardInput + rightX * strafeInput;
         float moveZ = flatZ * forwardInput + rightZ * strafeInput;
         const float length = std::sqrt(moveX * moveX + moveZ * moveZ);
@@ -2416,9 +2429,16 @@ void GameWindow::updatePlayer(float dt) {
     m_tabHeld = tab;
     const bool eKey = focused && keyDown('E');
     updateRevive(dt, eKey && !m_dead && !m_loadoutOpen && !matchFrozen());
+    if (m_zombies && eKey && !m_eHeld) {
+        tryPackWeapon();
+    }
     m_eHeld = eKey;
     const bool bKey = focused && keyDown('B');
-    if (bKey && !m_bHeld) {
+    if (m_zombies) {
+        if (m_loadoutOpen) {
+            setLoadoutOpen(false);
+        }
+    } else if (bKey && !m_bHeld) {
         setLoadoutOpen(!m_loadoutOpen);
     }
     m_bHeld = bKey;
@@ -2896,7 +2916,7 @@ bool GameWindow::moveBlocked(float x, float z) const {
     if (m_grounded && nextHit && nextHeight > m_playerY + 0.85f) {
         return true;
     }
-    return blockBlocksMove(x, m_playerY, z) || sceneryBlocksMove(x, m_playerY, z);
+    return blockBlocksMove(x, m_playerY, z) || sceneryBlocksMove(x, m_playerY, z) || papBlocksMove(x, z);
 }
 
 void GameWindow::applyRecoil() {
@@ -3100,6 +3120,37 @@ void GameWindow::writeBlocks() {
     };
     for (const PlaceBlock& block : m_blocks) {
         box(block);
+    }
+    if (m_zombies) {
+        float ground = 0.0f;
+        standAt(kPapX, kPapZ, 8.0f, ground);
+        const float hx = 0.55f;
+        const float hz = 0.42f;
+        const float y0 = ground;
+        const float y1 = ground + 1.35f;
+        const float x0 = kPapX - hx;
+        const float x1 = kPapX + hx;
+        const float z0 = kPapZ - hz;
+        const float z1 = kPapZ + hz;
+        const float p[8][3] = {
+            {x0, y0, z0}, {x1, y0, z0}, {x0, y0, z1}, {x1, y0, z1},
+            {x0, y1, z0}, {x1, y1, z0}, {x0, y1, z1}, {x1, y1, z1},
+        };
+        const int faces[6][4] = {{4, 5, 7, 6}, {0, 2, 3, 1}, {0, 1, 5, 4}, {2, 6, 7, 3}, {0, 4, 6, 2}, {1, 3, 7, 5}};
+        for (int f = 0; f < 6; ++f) {
+            const float shade = f == 0 ? 0.95f : 0.72f;
+            tri(p[faces[f][0]], p[faces[f][1]], p[faces[f][2]], 0.18f * shade, 0.42f * shade, 0.95f * shade);
+            tri(p[faces[f][0]], p[faces[f][2]], p[faces[f][3]], 0.18f * shade, 0.42f * shade, 0.95f * shade);
+        }
+        const float lid = y1 + 0.18f;
+        const float q[8][3] = {
+            {x0 + 0.08f, y1, z0 + 0.06f}, {x1 - 0.08f, y1, z0 + 0.06f}, {x0 + 0.08f, y1, z1 - 0.06f}, {x1 - 0.08f, y1, z1 - 0.06f},
+            {x0 + 0.08f, lid, z0 + 0.06f}, {x1 - 0.08f, lid, z0 + 0.06f}, {x0 + 0.08f, lid, z1 - 0.06f}, {x1 - 0.08f, lid, z1 - 0.06f},
+        };
+        for (int f = 0; f < 6; ++f) {
+            tri(q[faces[f][0]], q[faces[f][1]], q[faces[f][2]], 0.92f, 0.78f, 0.18f);
+            tri(q[faces[f][0]], q[faces[f][2]], q[faces[f][3]], 0.92f, 0.78f, 0.18f);
+        }
     }
     m_blockCount = count;
     if (count > 0) {
@@ -3656,7 +3707,9 @@ void GameWindow::writeWeapons() {
             pose.grounded = true;
             pose.team = m_dummyTeamOf[i] == kTeamRed ? kTeamRed : kTeamBlue;
             pose.animTime = m_dummyAnimTime[i];
-            drawHeld(pose, m_dummyYaw[i], 0.0f);
+            if (!m_zombies) {
+                drawHeld(pose, m_dummyYaw[i], 0.0f);
+            }
         }
     }
 
@@ -3849,6 +3902,9 @@ void GameWindow::hurtPlayer(float amount) {
     if (m_health <= 0.0f) {
         m_health = 0.0f;
         enterDeath();
+        if (m_zombies) {
+            finishMatch();
+        }
     }
 }
 
@@ -3883,7 +3939,7 @@ void GameWindow::enterDeath() {
     m_deathTime = 0.0f;
     m_health = 0.0f;
     ++m_deaths;
-    m_canRevive = m_deaths < 2 && !m_lastHitHead;
+    m_canRevive = !m_zombies && m_deaths < 2 && !m_lastHitHead;
     m_lastHitHead = false;
     sendReviveState();
     m_looking = false;
@@ -3905,6 +3961,10 @@ void GameWindow::enterDeath() {
 void GameWindow::updateDeath(float dt, bool focused) {
     m_deathTime += dt;
     const bool space = focused && keyDown(VK_SPACE);
+    if (m_zombies) {
+        m_spaceHeld = space;
+        return;
+    }
     if (space && !m_spaceHeld) {
         respawnPlayer();
         m_spaceHeld = space;
@@ -4124,6 +4184,7 @@ void GameWindow::beginRound(unsigned seed) {
     m_blueScore = 0;
     m_redScore = 0;
     m_matchLeft = kMatchSeconds;
+    m_zombieRound = 1;
     m_deaths = 0;
     m_canRevive = false;
     m_lastHitHead = false;
@@ -4179,7 +4240,18 @@ void GameWindow::beginRound(unsigned seed) {
         m_dummyFireTime[i] = 0.0f;
         m_dummyDeathTime[i] = 0.0f;
         m_dummyRevivable[i] = false;
+        m_zombieAttackWait[i] = 0.0f;
+        m_zombieStuck[i] = 0.0f;
     }
+    m_zombieSlow = 0.0f;
+    m_zombieSpawned = 0;
+    m_zombieRoundTime = 0.0f;
+    for (int i = 0; i < kWeaponCount; ++i) {
+        m_weaponPacked[i] = false;
+        m_weaponPapLevel[i] = 0;
+    }
+    m_zombiePoints = 0;
+    m_papUses = 0;
     m_fireReady = false;
     m_fireAiming = false;
     m_fireInbound = false;
@@ -4225,6 +4297,11 @@ void GameWindow::beginRound(unsigned seed) {
         m_nadeLive[i] = false;
     }
     respawnPlayer();
+    if (m_zombies) {
+        m_matchLeft = 0.0f;
+        m_zombieStartSound = true;
+        startZombieRound();
+    }
     if (m_hosting) {
         char line[64];
         sprintf_s(line, "M %u\n", m_worldSeed);
@@ -4240,7 +4317,9 @@ void GameWindow::rollWeather() {
     rand_s(&roll);
     const unsigned pick = roll % 100u;
     int weather = kWeatherClear;
-    if (pick >= 85u) {
+    if (m_zombies) {
+        weather = (pick & 1u) ? kWeatherRain : kWeatherFog;
+    } else if (pick >= 85u) {
         weather = kWeatherRain;
     } else if (pick >= 70u) {
         weather = kWeatherFog;
@@ -4251,6 +4330,9 @@ void GameWindow::rollWeather() {
 void GameWindow::applyWeather(int weather) {
     if (weather < kWeatherClear || weather > kWeatherRain) {
         weather = kWeatherClear;
+    }
+    if (m_zombies && weather == kWeatherClear) {
+        weather = kWeatherFog;
     }
     const bool changed = m_weather != weather;
     m_weather = weather;
@@ -6552,10 +6634,10 @@ void GameWindow::writeHud() {
         if (value < 0) {
             value = 0;
         }
-        if (value > 999) {
-            value = 999;
+        if (value > 99999) {
+            value = 99999;
         }
-        char digitsText[4] = {};
+        char digitsText[8] = {};
         sprintf_s(digitsText, "%d", value);
         float cursor = x;
         for (int i = 0; digitsText[i] != '\0'; ++i) {
@@ -6662,7 +6744,7 @@ void GameWindow::writeHud() {
         quad(x, barY, slot, slot, 0.08f, 0.09f, 0.11f);
         drawDigit(i + 1, x + 4.0f, barY + 4.0f, 3.0f, 0.75f, 0.78f, 0.82f);
         if (m_hotbarId[i] == 1) {
-            drawText(weaponDef(m_weaponIndex).shortName, x + 8.0f, barY + 18.0f, 1.7f, 0.90f, 0.90f, 0.86f);
+            drawText(m_weaponPapLevel[m_weaponIndex] > 0 ? "PAP" : weaponDef(m_weaponIndex).shortName, x + 8.0f, barY + 18.0f, 1.7f, m_weaponPapLevel[m_weaponIndex] > 0 ? 0.95f : 0.90f, m_weaponPapLevel[m_weaponIndex] > 0 ? 0.78f : 0.90f, m_weaponPapLevel[m_weaponIndex] > 0 ? 0.22f : 0.86f);
             drawNumber(m_mag[m_weaponIndex], x + 8.0f, barY + 36.0f, 2.2f);
             drawText("INF", x + 30.0f, barY + 38.0f, 1.4f, 0.72f, 0.74f, 0.70f);
         }
@@ -6684,7 +6766,24 @@ void GameWindow::writeHud() {
         drawScore(m_blueScore, width * 0.5f - 78.0f, 20.0f, 3.0f, 0.55f, 0.75f, 1.0f);
         drawText("RED", width * 0.5f + 28.0f, 22.0f, 2.2f, 0.95f, 0.32f, 0.28f);
         drawScore(m_redScore, width * 0.5f + 78.0f, 20.0f, 3.0f, 1.0f, 0.45f, 0.40f);
-        if (m_team == kTeamRed) {
+        if (m_zombies) {
+            drawText("ZOMBIES", 18.0f, 42.0f, 2.0f, 0.28f, 0.92f, 0.32f);
+            drawText("ROUND", 18.0f, 68.0f, 2.0f, 0.92f, 0.92f, 0.88f);
+            drawScore(m_zombieRound, 92.0f, 66.0f, 2.4f, 0.55f, 0.98f, 0.42f);
+            drawText("POINTS", 18.0f, 94.0f, 2.0f, 0.92f, 0.92f, 0.88f);
+            drawScore(m_zombiePoints, 108.0f, 92.0f, 2.4f, 0.98f, 0.86f, 0.28f);
+            const float papDx = m_playerX - kPapX;
+            const float papDz = m_playerZ - kPapZ;
+            if (papDx * papDx + papDz * papDz <= kPapRange * kPapRange) {
+                const char* papPrompt = "NEED 5000 POINTS";
+                if (m_papUses >= kPapMaxUses) {
+                    papPrompt = "PACK A PUNCH MAXED";
+                } else if (m_zombiePoints >= kPapCost) {
+                    papPrompt = "PRESS E TO PACK A PUNCH";
+                }
+                drawText(papPrompt, width * 0.5f - 150.0f, height * 0.62f, 2.0f, 0.95f, 0.82f, 0.22f);
+            }
+        } else if (m_team == kTeamRed) {
             drawText("TEAM RED", 18.0f, 42.0f, 2.0f, 0.95f, 0.32f, 0.28f);
         } else {
             drawText("TEAM BLUE", 18.0f, 42.0f, 2.0f, 0.35f, 0.62f, 0.98f);
@@ -6847,6 +6946,9 @@ void GameWindow::writeHud() {
             }
             const float sx = (ndcX * 0.5f + 0.5f) * width;
             const float sy = (0.5f - ndcY * 0.5f) * height;
+            if (m_zombies) {
+                continue;
+            }
             const bool red = m_dummyTeamOf[i] == kTeamRed;
             drawText("DUMMY", sx - 30.0f, sy - 10.0f, 2.0f, red ? 0.95f : 0.40f, red ? 0.32f : 0.62f, red ? 0.28f : 0.98f);
         }
@@ -7058,6 +7160,13 @@ void GameWindow::writeHud() {
             quad(barX, height * 0.5f + 58.0f, barW, 12.0f, 0.08f, 0.10f, 0.08f);
             quad(barX, height * 0.5f + 58.0f, barW * (fill > 1.0f ? 1.0f : fill), 12.0f, 0.24f, 0.90f, 0.32f);
         }
+    }
+
+    if (m_zombies && m_zombieBanner > 0.0f && m_countdown <= 0.0f) {
+        char roundText[16] = {};
+        sprintf_s(roundText, "ROUND %d", m_zombieRound);
+        const float roundW = textWidthOf(roundText, 7.0f);
+        drawText(roundText, (width - roundW) * 0.5f, height * 0.28f, 7.0f, 0.96f, 0.16f, 0.14f);
     }
 
     if (m_countdown > 0.0f || m_goTime > 0.0f) {
@@ -7422,11 +7531,15 @@ void GameWindow::render() {
             }
         }
         if (m_countdown <= 0.0f) {
-            m_matchLeft -= dt;
-            if (m_matchLeft <= 0.0f) {
-                m_matchLeft = 0.0f;
-                if (localClock) {
-                    finishMatch();
+            if (m_zombies) {
+                updateZombies(dt);
+            } else {
+                m_matchLeft -= dt;
+                if (m_matchLeft <= 0.0f) {
+                    m_matchLeft = 0.0f;
+                    if (localClock) {
+                        finishMatch();
+                    }
                 }
             }
         }
@@ -7474,6 +7587,7 @@ void GameWindow::render() {
     frame.sunDir = {kSunDirX, kSunDirY, kSunDirZ};
     frame.sunPad = 0.0f;
     frame.saturation = 1.0f;
+    frame.cheapPad[0] = m_zombies ? 1.0f : 0.0f;
     float buildX = 0.0f, buildZ = 0.0f, buildYaw = 0.0f, buildBase = 0.0f;
     sceneryBuildingFrame(0, buildX, buildZ, buildYaw, buildBase);
     frame.build0 = {buildX, buildZ, buildYaw, buildBase};
@@ -7556,9 +7670,7 @@ void GameWindow::render() {
     ID3D11SamplerState* samplers[2] = {m_shadowSamp.Get(), m_linearSamp.Get()};
     m_context->PSSetSamplers(0, 2, samplers);
     upload(0.0f);
-    renderPlanarReflection();
-    frame.reflectViewProj = g_drawFrame.reflectViewProj;
-    frame.waterY = g_drawFrame.waterY;
+    frame.waterY = waterY;
     m_context->RSSetViewports(1, &viewport);
     m_context->OMSetRenderTargets(1, m_sceneRTV ? m_sceneRTV.GetAddressOf() : m_target.GetAddressOf(), m_depthView.Get());
     ID3D11ShaderResourceView* shadowViews[7] = {
@@ -7595,6 +7707,7 @@ void GameWindow::render() {
     }
     if (m_leafCount > 0 && m_leafVB) {
         frame.alpha = 0.42f;
+        frame.cheapShade = 1.0f;
         upload(0.0f);
         const float blendFactor[4] = {0, 0, 0, 0};
         m_context->OMSetBlendState(m_blend.Get(), blendFactor, 0xffffffff);
@@ -7605,6 +7718,7 @@ void GameWindow::render() {
         m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
         m_context->OMSetDepthStencilState(m_depthOn.Get(), 0);
         frame.alpha = 1.0f;
+        frame.cheapShade = 0.0f;
         upload(0.0f);
     }
     if (m_waterCount > 0 && m_waterVB) {
@@ -10192,9 +10306,13 @@ void GameWindow::updateRemotePlayers(float dt) {
     }
     for (int i = 0; i < kDummyMax; ++i) {
         if (m_dummyLive[i]) {
-            m_dummyAnimTime[i] += dt;
+            const float animScale = (m_zombies && m_dummyHealth[i] > 0.0f) ? (m_zombieRunning[i] ? 1.55f : 0.88f) : 1.0f;
+            m_dummyAnimTime[i] += dt * animScale;
             if (m_dummyHealth[i] <= 0.0f) {
                 m_dummyDeathTime[i] += dt;
+                if (m_zombies && m_dummyDeathTime[i] >= 3.0f) {
+                    m_dummyLive[i] = false;
+                }
             } else {
                 m_dummyDeathTime[i] = 0.0f;
             }
@@ -10287,6 +10405,35 @@ void GameWindow::drawRemotePlayers() {
         m_remotePrevX[i] = m_remoteX[i];
         m_remotePrevZ[i] = m_remoteZ[i];
     }
+    std::vector<Vertex> zombieWalkMesh;
+    std::vector<Vertex> zombieRunMesh;
+    UINT zombieWalkCount = 0;
+    UINT zombieRunCount = 0;
+    if (m_zombies) {
+        zombieWalkMesh.resize(kPlayerVertexCapacity);
+        zombieRunMesh.resize(kPlayerVertexCapacity);
+        PlayerPose shared{};
+        shared.heightScale = 1.0f;
+        shared.grounded = true;
+        shared.team = kTeamRed;
+        shared.moveBlend = 1.0f;
+        shared.animTime = m_animTime * 0.88f;
+        shared.walkPhase = shared.animTime * 7.0f;
+        zombieWalkCount = buildPlayerMeshLocal(shared, zombieWalkMesh.data(), kPlayerVertexCapacity);
+        shared.animTime = m_animTime * 1.55f;
+        shared.walkPhase = shared.animTime * 11.0f;
+        zombieRunCount = buildPlayerMeshLocal(shared, zombieRunMesh.data(), kPlayerVertexCapacity);
+        for (UINT v = 0; v < zombieWalkCount; ++v) {
+            zombieWalkMesh[v].r = zombieWalkMesh[v].r * 0.62f + 0.16f;
+            zombieWalkMesh[v].g = zombieWalkMesh[v].g * 0.58f + 0.34f;
+            zombieWalkMesh[v].b = zombieWalkMesh[v].b * 0.48f + 0.10f;
+        }
+        for (UINT v = 0; v < zombieRunCount; ++v) {
+            zombieRunMesh[v].r = zombieRunMesh[v].r * 0.62f + 0.16f;
+            zombieRunMesh[v].g = zombieRunMesh[v].g * 0.58f + 0.34f;
+            zombieRunMesh[v].b = zombieRunMesh[v].b * 0.48f + 0.10f;
+        }
+    }
     for (int i = 0; i < kDummyMax; ++i) {
         if (!m_dummyLive[i]) {
             continue;
@@ -10300,12 +10447,36 @@ void GameWindow::drawRemotePlayers() {
         pose.grounded = true;
         pose.team = m_dummyTeamOf[i] == kTeamRed ? kTeamRed : kTeamBlue;
         pose.animTime = m_dummyAnimTime[i];
-        pose.moveBlend = 0.0f;
+        pose.moveBlend = (m_zombies && m_dummyHealth[i] > 0.0f) ? 1.0f : 0.0f;
+        pose.walkPhase = m_dummyAnimTime[i] * (m_zombieRunning[i] ? 11.0f : 7.0f);
         pose.shootBlend = 0.0f;
         pose.ragdoll = m_dummyHealth[i] <= 0.0f;
         pose.ragdollTime = pose.ragdoll ? m_dummyDeathTime[i] : 0.0f;
         std::vector<Vertex> verts(kPlayerVertexCapacity);
-        const UINT count = buildPlayerMesh(pose, verts.data(), kPlayerVertexCapacity);
+        UINT count = 0;
+        if (m_zombies && !pose.ragdoll && zombieWalkCount > 0) {
+            const std::vector<Vertex>& src = m_zombieRunning[i] && zombieRunCount > 0 ? zombieRunMesh : zombieWalkMesh;
+            count = m_zombieRunning[i] && zombieRunCount > 0 ? zombieRunCount : zombieWalkCount;
+            const float yawSin = std::sin(pose.yaw);
+            const float yawCos = std::cos(pose.yaw);
+            for (UINT v = 0; v < count; ++v) {
+                const float lx = src[v].x;
+                const float lz = src[v].z;
+                verts[v] = src[v];
+                verts[v].x = pose.x + lx * yawCos + lz * yawSin;
+                verts[v].y = pose.y + src[v].y;
+                verts[v].z = pose.z - lx * yawSin + lz * yawCos;
+            }
+        } else {
+            count = buildPlayerMesh(pose, verts.data(), kPlayerVertexCapacity);
+            if (m_zombies) {
+                for (UINT v = 0; v < count; ++v) {
+                    verts[v].r = verts[v].r * 0.62f + 0.16f;
+                    verts[v].g = verts[v].g * 0.58f + 0.34f;
+                    verts[v].b = verts[v].b * 0.48f + 0.10f;
+                }
+            }
+        }
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(m_context->Map(m_playerVB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             std::memcpy(mapped.pData, verts.data(), sizeof(Vertex) * count);
@@ -10656,6 +10827,9 @@ void GameWindow::updateBirds(float dt) {
 }
 
 bool GameWindow::dummyIsTeammate(int dummy) const {
+    if (m_zombies) {
+        return false;
+    }
     return dummy >= 0 && dummy < kDummyMax && m_dummyLive[dummy] && m_dummyTeamOf[dummy] == m_team;
 }
 
@@ -10689,7 +10863,13 @@ void GameWindow::applyDummyHit(int dummy, int part, float hitX, float hitY, floa
         const float body = weaponDef(m_weaponIndex).damage;
         damage = part == 1 ? body + 17.0f : body;
     }
+    if (m_weaponPapLevel[m_weaponIndex] > 0) {
+        damage *= 1.0f + 0.75f * static_cast<float>(m_weaponPapLevel[m_weaponIndex]);
+    }
     hurtDummy(dummy, damage, m_weaponIndex);
+    if (m_zombies) {
+        m_zombiePoints += kZombieHitPoints;
+    }
     spawnBlood(hitX, hitY, hitZ);
     playSoundFile(L"minecraft_hit_soundmp3converter_WmKv8sp.mp3", L"hit", false, 1, m_playerX, m_playerY, m_playerZ, true);
     m_hitMarker = 0.18f;
@@ -10743,6 +10923,480 @@ int GameWindow::spawnDummyAtAim() {
     m_dummyDeathTime[slot] = 0.0f;
     m_dummyRevivable[slot] = false;
     return slot;
+}
+
+float GameWindow::zombieHealthForRound(int round) const {
+    float health = 100.0f;
+    for (int i = 1; i < round; ++i) {
+        health *= 1.28f;
+    }
+    return health;
+}
+
+bool GameWindow::zombieBlocked(float x, float z, float feetY) const {
+    const float edge = kTerrainHalf - 0.7f;
+    if (x < -edge || x > edge || z < -edge || z > edge) {
+        return true;
+    }
+    float nextHeight = 0.0f;
+    const bool nextHit = standAt(x, z, feetY, nextHeight);
+    if (nextHit && nextHeight > feetY + 0.95f) {
+        return true;
+    }
+    return blockBlocksMove(x, feetY, z) || sceneryBlocksMove(x, feetY, z) || papBlocksMove(x, z);
+}
+
+bool GameWindow::playerSeesPoint(float x, float y, float z) const {
+    float eyeX = 0.0f, eyeY = 0.0f, eyeZ = 0.0f, fwdX = 0.0f, fwdY = 0.0f, fwdZ = 0.0f, rightX = 0.0f, rightZ = 0.0f, fov = kFovY;
+    viewPose(eyeX, eyeY, eyeZ, fwdX, fwdY, fwdZ, rightX, rightZ, fov);
+    const float dx = x - eyeX;
+    const float dy = y - eyeY;
+    const float dz = z - eyeZ;
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist < 0.001f) {
+        return true;
+    }
+    const float look = (dx * fwdX + dy * fwdY + dz * fwdZ) / dist;
+    if (look < 0.42f) {
+        return false;
+    }
+    const float steps = dist / 1.15f;
+    const int count = steps < 1.0f ? 1 : static_cast<int>(steps);
+    for (int i = 1; i < count; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(count);
+        if (sceneryBlocksShot(eyeX + dx * t, eyeY + dy * t, eyeZ + dz * t)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool GameWindow::spawnZombieOutsideLos() {
+    int slot = -1;
+    for (int i = 0; i < kDummyMax; ++i) {
+        if (!m_dummyLive[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return false;
+    }
+    const bool forceSpawn = m_zombieRoundTime >= kZombieSpawnWindow;
+    for (int attempt = 0; attempt < 18; ++attempt) {
+        unsigned roll = 0;
+        rand_s(&roll);
+        const float angle = (static_cast<float>(roll % 6283u) / 1000.0f);
+        rand_s(&roll);
+        const float dist = 12.0f + static_cast<float>(roll % 1800u) / 100.0f;
+        const float x = m_playerX + std::cos(angle) * dist;
+        const float z = m_playerZ + std::sin(angle) * dist;
+        float ground = 0.0f;
+        if (!standAt(x, z, m_playerY + 2.0f, ground) || zombieBlocked(x, z, ground)) {
+            continue;
+        }
+        if (!forceSpawn && playerSeesPoint(x, ground + 0.9f, z) && attempt < 14) {
+            continue;
+        }
+        m_dummyLive[slot] = true;
+        m_dummyX[slot] = x;
+        m_dummyY[slot] = ground;
+        m_dummyZ[slot] = z;
+        m_dummyYaw[slot] = std::atan2(m_playerX - x, m_playerZ - z);
+        m_dummyHealth[slot] = zombieHealthForRound(m_zombieRound);
+        m_dummyTeamOf[slot] = kTeamRed;
+        m_dummyGasTime[slot] = 0.0f;
+        m_dummyDeathTime[slot] = 0.0f;
+        m_dummyRevivable[slot] = false;
+        m_dummyAnimTime[slot] = 0.0f;
+        m_zombieAttackWait[slot] = 0.0f;
+        m_zombieStuck[slot] = 0.0f;
+        m_zombieRepath[slot] = 0.0f;
+        m_zombieVoiceWait[slot] = 1.2f + static_cast<float>(slot) * 0.18f;
+        m_zombieSprint[slot] = false;
+        m_zombieRunning[slot] = false;
+        m_zombiePathX[slot] = x;
+        m_zombiePathZ[slot] = z;
+        return true;
+    }
+    return false;
+}
+
+void GameWindow::rebuildZombieWalk(float feetY) {
+    constexpr int kGrid = 80;
+    constexpr float kCell = kTerrainSize / static_cast<float>(kGrid);
+    for (int cz = 0; cz < kGrid; ++cz) {
+        for (int cx = 0; cx < kGrid; ++cx) {
+            const float x = -kTerrainHalf + (static_cast<float>(cx) + 0.5f) * kCell;
+            const float z = -kTerrainHalf + (static_cast<float>(cz) + 0.5f) * kCell;
+            float ground = 0.0f;
+            const bool ok = standAt(x, z, feetY + 1.4f, ground) && !zombieBlocked(x, z, ground);
+            m_zombieWalk[cz * kGrid + cx] = ok ? 1 : 0;
+        }
+    }
+}
+
+bool GameWindow::zombiePathStep(float fromX, float fromZ, float feetY, float goalX, float goalZ, float& nextX, float& nextZ) const {
+    constexpr int kGrid = 80;
+    constexpr float kCell = kTerrainSize / static_cast<float>(kGrid);
+    auto cellOf = [&](float v) {
+        int cell = static_cast<int>((v + kTerrainHalf) / kCell);
+        if (cell < 0) {
+            cell = 0;
+        }
+        if (cell >= kGrid) {
+            cell = kGrid - 1;
+        }
+        return cell;
+    };
+    auto worldOf = [&](int cell) {
+        return -kTerrainHalf + (static_cast<float>(cell) + 0.5f) * kCell;
+    };
+    auto walkable = [&](int cx, int cz) {
+        return m_zombieWalk[cz * kGrid + cx] != 0;
+    };
+    (void)feetY;
+
+    const int startX = cellOf(fromX);
+    const int startZ = cellOf(fromZ);
+    int goalCX = cellOf(goalX);
+    int goalCZ = cellOf(goalZ);
+    if (!walkable(goalCX, goalCZ)) {
+        int best = 9999;
+        for (int dz = -3; dz <= 3; ++dz) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                const int cx = goalCX + dx;
+                const int cz = goalCZ + dz;
+                if (cx < 0 || cz < 0 || cx >= kGrid || cz >= kGrid || !walkable(cx, cz)) {
+                    continue;
+                }
+                const int score = dx * dx + dz * dz;
+                if (score < best) {
+                    best = score;
+                    goalCX = cx;
+                    goalCZ = cz;
+                }
+            }
+        }
+        if (best == 9999) {
+            return false;
+        }
+    }
+
+    int parentX[kGrid * kGrid];
+    int parentZ[kGrid * kGrid];
+    unsigned char seen[kGrid * kGrid]{};
+    int queue[kGrid * kGrid];
+    int head = 0;
+    int tail = 0;
+    const int start = startZ * kGrid + startX;
+    seen[start] = 1;
+    parentX[start] = startX;
+    parentZ[start] = startZ;
+    queue[tail++] = start;
+    const int goal = goalCZ * kGrid + goalCX;
+    bool found = start == goal;
+    const int dirs[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+    while (head < tail && !found) {
+        const int cur = queue[head++];
+        const int cx = cur % kGrid;
+        const int cz = cur / kGrid;
+        for (const auto& dir : dirs) {
+            const int nx = cx + dir[0];
+            const int nz = cz + dir[1];
+            if (nx < 0 || nz < 0 || nx >= kGrid || nz >= kGrid) {
+                continue;
+            }
+            const int id = nz * kGrid + nx;
+            if (seen[id] || !walkable(nx, nz)) {
+                continue;
+            }
+            if (dir[0] != 0 && dir[1] != 0 && (!walkable(cx + dir[0], cz) || !walkable(cx, cz + dir[1]))) {
+                continue;
+            }
+            seen[id] = 1;
+            parentX[id] = cx;
+            parentZ[id] = cz;
+            queue[tail++] = id;
+            if (id == goal) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    int cx = goalCX;
+    int cz = goalCZ;
+    int prevX = cx;
+    int prevZ = cz;
+    while (!(cx == startX && cz == startZ)) {
+        prevX = cx;
+        prevZ = cz;
+        const int id = cz * kGrid + cx;
+        cx = parentX[id];
+        cz = parentZ[id];
+    }
+    if (prevX == startX && prevZ == startZ) {
+        nextX = goalX;
+        nextZ = goalZ;
+        return true;
+    }
+    nextX = worldOf(prevX);
+    nextZ = worldOf(prevZ);
+    return true;
+}
+
+float GameWindow::zombieMoveSpeed(int index) const {
+    const bool run = m_zombieSprint[index] || m_zombieRound >= kZombieRunRound;
+    if (!run) {
+        return kZombieWalkSpeed;
+    }
+    float runSpeed = 2.35f + static_cast<float>(m_zombieRound - kZombieRunRound) * 0.08f;
+    if (m_zombieSprint[index]) {
+        runSpeed = kZombieRunSpeed;
+    }
+    if (runSpeed > kZombieRunSpeed) {
+        runSpeed = kZombieRunSpeed;
+    }
+    return runSpeed;
+}
+
+bool GameWindow::papBlocksMove(float x, float z) const {
+    if (!m_zombies) {
+        return false;
+    }
+    return std::fabs(x - kPapX) < 0.72f && std::fabs(z - kPapZ) < 0.58f;
+}
+
+void GameWindow::tryPackWeapon() {
+    if (!m_zombies || m_dead || m_hotbarId[m_hotbar] != 1) {
+        return;
+    }
+    const float dx = m_playerX - kPapX;
+    const float dz = m_playerZ - kPapZ;
+    if (dx * dx + dz * dz > kPapRange * kPapRange) {
+        return;
+    }
+    if (m_papUses >= kPapMaxUses || m_zombiePoints < kPapCost) {
+        return;
+    }
+    m_zombiePoints -= kPapCost;
+    ++m_papUses;
+    ++m_weaponPapLevel[m_weaponIndex];
+    m_weaponPacked[m_weaponIndex] = true;
+    m_mag[m_weaponIndex] = magSizeFor(m_weaponIndex);
+}
+
+void GameWindow::startZombieRound() {
+    for (int i = 0; i < kDummyMax; ++i) {
+        m_dummyLive[i] = false;
+        m_dummyHealth[i] = 0.0f;
+        m_dummyDeathTime[i] = 0.0f;
+        m_dummyRevivable[i] = false;
+        m_zombieAttackWait[i] = 0.0f;
+        m_zombieStuck[i] = 0.0f;
+        m_zombieRepath[i] = 0.0f;
+        m_zombieVoiceWait[i] = 0.0f;
+        m_zombieSprint[i] = false;
+        m_zombieRunning[i] = false;
+    }
+    m_zombieSpawned = 0;
+    m_zombieRoundTime = 0.0f;
+    m_zombieLastRoll = false;
+    m_zombieBannerPending = true;
+    m_zombieWalkAge = 1.0f;
+    m_zombieScreechWait = 0.0f;
+    m_zombieRunAnnounced = false;
+}
+
+void GameWindow::playRunnerScreech(int index) {
+    if (index < 0 || index >= kDummyMax) {
+        return;
+    }
+    playSoundFile(L"u_klymi2aebc-zombie-screech-sound-effect-312865-446996.mp3", L"zscreech", false, 0, m_dummyX[index], m_dummyY[index], m_dummyZ[index], true, 1.0f);
+    m_zombieScreechWait = 3.4f;
+}
+
+void GameWindow::updateZombies(float dt) {
+    if (!m_zombies || m_dead || matchFrozen()) {
+        return;
+    }
+    m_zombieRoundTime += dt;
+    if (m_zombieBannerPending) {
+        m_zombieBannerPending = false;
+        m_zombieBanner = 2.4f;
+        if (m_zombieStartSound) {
+            m_zombieStartSound = false;
+            playSoundFile(L"alex_jauk-mutated-zombie-sound-211722.mp3", L"zstart", false, 0, m_playerX, m_playerY, m_playerZ, true, 1.0f);
+        }
+    }
+    if (m_zombieBanner > 0.0f) {
+        m_zombieBanner -= dt;
+        if (m_zombieBanner < 0.0f) {
+            m_zombieBanner = 0.0f;
+        }
+    }
+    if (m_zombieScreechWait > 0.0f) {
+        m_zombieScreechWait -= dt;
+        if (m_zombieScreechWait < 0.0f) {
+            m_zombieScreechWait = 0.0f;
+        }
+    }
+    m_zombieWalkAge += dt;
+    if (m_zombieWalkAge >= 0.22f) {
+        rebuildZombieWalk(m_playerY);
+        m_zombieWalkAge = 0.0f;
+    }
+    const float spawnEvery = kZombieSpawnWindow / static_cast<float>(kZombieSpawnCount);
+    while (m_zombieSpawned < kZombieSpawnCount && m_zombieRoundTime >= spawnEvery * static_cast<float>(m_zombieSpawned)) {
+        if (!spawnZombieOutsideLos()) {
+            break;
+        }
+        ++m_zombieSpawned;
+    }
+    if (m_zombieRoundTime >= kZombieSpawnWindow && m_zombieSpawned < kZombieSpawnCount) {
+        if (spawnZombieOutsideLos()) {
+            ++m_zombieSpawned;
+        }
+    }
+
+    int alive = 0;
+    for (int i = 0; i < kDummyMax; ++i) {
+        if (!m_dummyLive[i] || m_dummyHealth[i] <= 0.0f) {
+            continue;
+        }
+        ++alive;
+        if (m_zombieAttackWait[i] > 0.0f) {
+            m_zombieAttackWait[i] -= dt;
+            if (m_zombieAttackWait[i] < 0.0f) {
+                m_zombieAttackWait[i] = 0.0f;
+            }
+        }
+        const float dx = m_playerX - m_dummyX[i];
+        const float dz = m_playerZ - m_dummyZ[i];
+        const float dist = std::sqrt(dx * dx + dz * dz);
+        m_dummyYaw[i] = std::atan2(dx, dz);
+        m_zombieVoiceWait[i] -= dt;
+        if (m_zombieVoiceWait[i] <= 0.0f) {
+            m_zombieVoiceWait[i] = 5.2f;
+            unsigned roll = 0;
+            rand_s(&roll);
+            if ((roll % 100u) < 3u) {
+                if (dist <= 12.0f) {
+                    playSoundFile(L"vilches86-zombie-15965.mp3", L"znear", false, 0, m_dummyX[i], m_dummyY[i], m_dummyZ[i], true, 0.95f);
+                } else {
+                    playSoundFile(L"alex_jauk-zombie-screaming-207590.mp3", L"zfar", false, 0, m_dummyX[i], m_dummyY[i], m_dummyZ[i], true, 0.90f);
+                }
+            }
+        }
+        const float speed = zombieMoveSpeed(i);
+        const bool wasRunning = m_zombieRunning[i];
+        m_zombieRunning[i] = speed > kZombieWalkSpeed + 0.05f;
+        if (m_zombieRunning[i] && (!wasRunning || !m_zombieRunAnnounced) && m_zombieScreechWait <= 0.0f) {
+            playRunnerScreech(i);
+            m_zombieRunAnnounced = true;
+        } else if (m_zombieRunning[i] && m_zombieScreechWait <= 0.0f) {
+            unsigned screechRoll = 0;
+            rand_s(&screechRoll);
+            m_zombieScreechWait = 2.8f;
+            if ((screechRoll % 100u) < 22u) {
+                playRunnerScreech(i);
+            }
+        }
+        if (dist > 0.001f && dist > kZombieReach * 0.72f) {
+            const float step = speed * dt;
+            float goalX = m_playerX;
+            float goalZ = m_playerZ;
+            m_zombieRepath[i] -= dt;
+            if (m_zombieRepath[i] <= 0.0f) {
+                float pathX = goalX;
+                float pathZ = goalZ;
+                if (zombiePathStep(m_dummyX[i], m_dummyZ[i], m_dummyY[i], goalX, goalZ, pathX, pathZ)) {
+                    m_zombiePathX[i] = pathX;
+                    m_zombiePathZ[i] = pathZ;
+                } else {
+                    m_zombiePathX[i] = goalX;
+                    m_zombiePathZ[i] = goalZ;
+                }
+                m_zombieRepath[i] = 0.38f;
+            }
+            goalX = m_zombiePathX[i];
+            goalZ = m_zombiePathZ[i];
+            const float pdx = goalX - m_dummyX[i];
+            const float pdz = goalZ - m_dummyZ[i];
+            const float pdist = std::sqrt(pdx * pdx + pdz * pdz);
+            const float dirX = pdist > 0.001f ? pdx / pdist : dx / dist;
+            const float dirZ = pdist > 0.001f ? pdz / pdist : dz / dist;
+            bool moved = false;
+            const float tries[] = {0.0f, 0.55f, -0.55f, 1.10f, -1.10f, 1.70f, -1.70f, 2.40f, -2.40f, 3.14f};
+            for (float turn : tries) {
+                const float cs = std::cos(turn);
+                const float sn = std::sin(turn);
+                const float mx = dirX * cs - dirZ * sn;
+                const float mz = dirX * sn + dirZ * cs;
+                const float nextX = m_dummyX[i] + mx * step;
+                const float nextZ = m_dummyZ[i] + mz * step;
+                if (!zombieBlocked(nextX, nextZ, m_dummyY[i])) {
+                    m_dummyX[i] = nextX;
+                    m_dummyZ[i] = nextZ;
+                    moved = true;
+                    break;
+                }
+            }
+            if (moved) {
+                m_zombieStuck[i] = 0.0f;
+            } else {
+                m_zombieStuck[i] += dt;
+                if (m_zombieStuck[i] > 0.45f) {
+                    const float side = (i & 1) ? 1.0f : -1.0f;
+                    const float nextX = m_dummyX[i] - dirZ * side * step * 1.4f;
+                    const float nextZ = m_dummyZ[i] + dirX * side * step * 1.4f;
+                    if (!zombieBlocked(nextX, nextZ, m_dummyY[i])) {
+                        m_dummyX[i] = nextX;
+                        m_dummyZ[i] = nextZ;
+                    }
+                }
+            }
+        }
+        float ground = m_dummyY[i];
+        if (standAt(m_dummyX[i], m_dummyZ[i], m_dummyY[i] + 1.2f, ground)) {
+            m_dummyY[i] = ground;
+        }
+        const float adx = m_playerX - m_dummyX[i];
+        const float adz = m_playerZ - m_dummyZ[i];
+        const float reach = std::sqrt(adx * adx + adz * adz);
+        if (reach <= kZombieReach && m_zombieAttackWait[i] <= 0.0f && !m_dead) {
+            hurtPlayer(kZombieAttackDamage);
+            m_zombieSlow = 1.8f;
+            m_zombieAttackWait[i] = kZombieAttackCooldown;
+        }
+    }
+
+    if (m_zombieSpawned >= kZombieSpawnCount && alive == 1 && !m_zombieLastRoll) {
+        m_zombieLastRoll = true;
+        unsigned roll = 0;
+        rand_s(&roll);
+        if ((roll % 100u) < 30u) {
+            for (int i = 0; i < kDummyMax; ++i) {
+                if (m_dummyLive[i] && m_dummyHealth[i] > 0.0f) {
+                    m_zombieSprint[i] = true;
+                    m_zombieRunning[i] = true;
+                    playRunnerScreech(i);
+                    break;
+                }
+            }
+        }
+    }
+    if (m_zombieSpawned >= kZombieSpawnCount && alive == 0) {
+        if (m_zombieRound >= kZombieRoundMax) {
+            finishMatch();
+        } else {
+            ++m_zombieRound;
+            startZombieRound();
+        }
+    }
 }
 
 void GameWindow::spawnDownedTeammate() {
@@ -10826,6 +11480,9 @@ void GameWindow::runDevCommand(UINT command) {
             weather = kWeatherFog;
         } else if (command == kDevWeatherRainCommand) {
             weather = kWeatherRain;
+        }
+        if (m_zombies && weather == kWeatherClear) {
+            weather = kWeatherFog;
         }
         if (m_hosting || m_sockets[0] == INVALID_SOCKET) {
             applyWeather(weather);
@@ -11157,7 +11814,13 @@ void GameWindow::leaveToMenu() {
     stopNetwork();
     stopSound(L"rain");
     stopSound(L"crow");
+    m_zombies = false;
     applyWeather(kWeatherClear);
+    m_zombieSlow = 0.0f;
+    for (int i = 0; i < kDummyMax; ++i) {
+        m_dummyLive[i] = false;
+        m_dummyHealth[i] = 0.0f;
+    }
     m_screen = GameScreen::Menu;
     m_quitConfirm = false;
     m_settingsFromPause = false;
@@ -11248,12 +11911,26 @@ void GameWindow::clickFrontEnd(int x, int y) {
     const float btnH = 52.0f;
     const float btnX = (width - btnW) * 0.5f;
     if (m_screen == GameScreen::Menu) {
+        if (hit(btnX + btnW + 16.0f, height * 0.46f + 128.0f, 168.0f, btnH)) {
+            m_zombiesSelect = !m_zombiesSelect;
+            return;
+        }
         if (hit(btnX, height * 0.46f, btnW, btnH)) {
             stopNetwork();
+            m_zombies = m_zombiesSelect;
+            restartMatch();
             enterMatch();
             return;
         }
         if (hit(btnX, height * 0.46f + 64.0f, btnW, btnH)) {
+            if (m_zombiesSelect) {
+                stopNetwork();
+                m_zombies = true;
+                restartMatch();
+                enterMatch();
+                return;
+            }
+            m_zombies = false;
             hostGame();
             if (m_hosting) {
                 enterMatch();
@@ -11263,6 +11940,14 @@ void GameWindow::clickFrontEnd(int x, int y) {
             return;
         }
         if (hit(btnX, height * 0.46f + 128.0f, btnW, btnH)) {
+            if (m_zombiesSelect) {
+                stopNetwork();
+                m_zombies = true;
+                restartMatch();
+                enterMatch();
+                return;
+            }
+            m_zombies = false;
             joinGame();
             if (m_sockets[0] != INVALID_SOCKET) {
                 enterMatch();
@@ -11409,6 +12094,9 @@ void GameWindow::drawUiText() {
             fill(btnX, y, btnW, btnH, 0.08f, 0.09f, 0.11f, 0.82f);
             label(items[i], btnX, y, btnW, btnH, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
         }
+        const float joinY = height * 0.46f + 128.0f;
+        fill(btnX + btnW + 16.0f, joinY, 168.0f, btnH, m_zombiesSelect ? 0.10f : 0.08f, m_zombiesSelect ? 0.22f : 0.09f, 0.11f, 0.86f);
+        label(m_zombiesSelect ? L"zombies" : L"standard", btnX + btnW + 16.0f, joinY, 168.0f, btnH, m_menuFormat.Get(), 0.95f, 0.95f, 0.92f);
         if (m_kickReason[0] != '\0') {
             wchar_t kickText[160];
             wchar_t reasonWide[96];

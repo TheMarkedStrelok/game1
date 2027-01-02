@@ -1078,7 +1078,7 @@ void sceneryBuildMesh(Vertex* vertices, unsigned capacity, unsigned& vertexCount
             addLimb(vertices, capacity, vertexCount, prop.x, prop.y, prop.z, prop.x, prop.y + stumpH, prop.z,
                     prop.radius, prop.radius * (g_weather == 1 ? 0.92f : 0.74f), 0.36f, 0.22f, 0.10f);
             if (g_weather != 1 && prop.fall < 1.0f) {
-                addFractalTree(vertices, capacity, vertexCount, prop, false, true);
+                addFractalTree(vertices, capacity, vertexCount, prop, false, false);
             }
             transformTreeVerts(vertices, start, vertexCount, prop);
         } else if (prop.kind == 1) {
@@ -1148,6 +1148,28 @@ void sceneryBuildLeaves(Vertex* vertices, unsigned capacity, unsigned& vertexCou
         addFractalTree(vertices, capacity, vertexCount, prop, false, true);
         transformTreeVerts(vertices, start, vertexCount, prop);
     }
+    unsigned write = 0;
+    for (unsigned i = 0; i + 2 < vertexCount; i += 3) {
+        const Vertex& a = vertices[i];
+        const Vertex& b = vertices[i + 1];
+        const Vertex& c = vertices[i + 2];
+        const float abx = b.x - a.x;
+        const float aby = b.y - a.y;
+        const float abz = b.z - a.z;
+        const float acx = c.x - a.x;
+        const float acy = c.y - a.y;
+        const float acz = c.z - a.z;
+        const float nx = aby * acz - abz * acy;
+        const float ny = abz * acx - abx * acz;
+        const float nz = abx * acy - aby * acx;
+        if (nx * nx + ny * ny + nz * nz < 0.0000004f) {
+            continue;
+        }
+        vertices[write++] = a;
+        vertices[write++] = b;
+        vertices[write++] = c;
+    }
+    vertexCount = write;
 }
 
 bool sceneryUpdate(float dt) {

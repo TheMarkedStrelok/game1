@@ -477,6 +477,15 @@ bool loadPlayerModels() {
     return g_soldiers[0].ready || g_soldiers[1].ready;
 }
 
+unsigned buildPlayerMeshLocal(const PlayerPose& pose, Vertex* out, unsigned capacity) {
+    PlayerPose local = pose;
+    local.x = 0.0f;
+    local.y = 0.0f;
+    local.z = 0.0f;
+    local.yaw = 0.0f;
+    return buildPlayerMesh(local, out, capacity);
+}
+
 unsigned buildPlayerMesh(const PlayerPose& pose, Vertex* out, unsigned capacity) {
     if (!g_loadTried) {
         loadPlayerModels();

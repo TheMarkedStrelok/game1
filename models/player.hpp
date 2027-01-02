@@ -25,4 +25,5 @@ struct PlayerPose {
 
 bool loadPlayerModels();
 unsigned buildPlayerMesh(const PlayerPose& pose, Vertex* out, unsigned capacity);
+unsigned buildPlayerMeshLocal(const PlayerPose& pose, Vertex* out, unsigned capacity);
 bool playerRightHand(const PlayerPose& pose, float& x, float& y, float& z);
